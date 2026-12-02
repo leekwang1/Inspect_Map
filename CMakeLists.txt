@@ -125,8 +125,16 @@ add_library(InspectionMapEngine STATIC apps/inspection_map_engine.cpp apps/inspe
 target_link_libraries(InspectionMapEngine PUBLIC Qt6::Core Qt6::Gui Qt6::Sql)
 target_include_directories(InspectionMapEngine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/apps)
 
-add_executable(InspectionMapEditor WIN32 apps/inspection_map_editor.cpp)
-target_link_libraries(InspectionMapEditor PRIVATE InspectionMapEngine InspectCore Qt6::Widgets)
+add_executable(InspectionMapEditor WIN32 apps/inspection_map_editor.cpp
+    apps/map_damage_3d_view.cpp apps/map_damage_3d_view.h
+    apps/lidar_preview.cpp apps/lidar_preview.h)
+target_compile_definitions(InspectionMapEditor PRIVATE INSPECTMAP_WITH_VTK)
+target_link_libraries(InspectionMapEditor PRIVATE InspectionMapEngine RegistrationEngine InspectCore
+    Qt6::Widgets Qt6::OpenGLWidgets VTK::RenderingCore VTK::RenderingOpenGL2
+    VTK::InteractionStyle VTK::GUISupportQt VTK::FiltersSources)
+vtk_module_autoinit(TARGETS InspectionMapEditor MODULES ${VTK_LIBRARIES})
+add_custom_command(TARGET InspectionMapEditor POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${VTK_RUNTIME_DLLS} $<TARGET_FILE_DIR:InspectionMapEditor> VERBATIM)
 add_custom_command(TARGET InspectionMapEditor POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     $<TARGET_FILE:OpenCVWorld> $<TARGET_FILE_DIR:InspectionMapEditor>)
 deploy_qt_runtime(InspectionMapEditor)

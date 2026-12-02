@@ -1,8 +1,10 @@
 #include "damage_store.h"
 #include "inspection_map_engine.h"
 #include "inspection_map_workflow.h"
+#include "map_damage_3d_view.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFile>
@@ -30,6 +32,7 @@
 #include <QImageIOHandler>
 #include <QTransform>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSplitter>
@@ -39,6 +42,7 @@
 #include <QSqlQuery>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -657,7 +661,10 @@ public:
         leftLayout->setContentsMargins(16, 10, 8, 16);
         leftLayout->addWidget(new QLabel(QStringLiteral("부재")));
         parts_ = new QListWidget;
-        connect(parts_, &QListWidget::currentRowChanged, this, [this] { refreshDrawings(); });
+        connect(parts_, &QListWidget::currentRowChanged, this, [this] {
+            refreshDrawings();
+            refresh3DParts();
+        });
         leftLayout->addWidget(parts_, 1);
         leftLayout->addWidget(new QLabel(QStringLiteral("도면 방향")));
         drawings_ = new QListWidget;
@@ -665,6 +672,7 @@ public:
         leftLayout->addWidget(drawings_, 1);
         split->addWidget(left);
 
+        views_ = new QTabWidget;
         auto *center = new QWidget;
         auto *centerLayout = new QVBoxLayout(center);
         centerLayout->setContentsMargins(8, 10, 8, 16);
@@ -681,7 +689,60 @@ public:
         view_->selectionCleared = [this] { clearDamageSelection(); };
         view_->setScene(scene_);
         centerLayout->addWidget(view_, 1);
-        split->addWidget(center);
+        views_->addTab(center, QStringLiteral("2D 망도"));
+        threePage_ = new QWidget;
+        auto *threeLayout = new QVBoxLayout(threePage_);
+        threeLayout->setContentsMargins(8, 10, 8, 16);
+        auto *threeBar = new QHBoxLayout;
+        show3DCloud_ = new QCheckBox(QStringLiteral("점군"));
+        show3DCameras_ = new QCheckBox(QStringLiteral("촬영 위치"));
+        show3DFrustum_ = new QCheckBox(QStringLiteral("프러스텀 · 근사"));
+        wire3D_ = new QCheckBox(QStringLiteral("모델 와이어"));
+        camera3D_ = new QComboBox;
+        camera3D_->setMinimumWidth(150);
+        auto *fit3D = new QPushButton(QStringLiteral("맞춤"));
+        for (auto *box : {show3DCloud_, show3DCameras_, show3DFrustum_})
+            threeBar->addWidget(box);
+        threeBar->addStretch();
+        threeLayout->addLayout(threeBar);
+        auto *threeOptions = new QHBoxLayout;
+        threeOptions->addWidget(wire3D_);
+        threeOptions->addWidget(camera3D_, 1);
+        threeOptions->addWidget(fit3D);
+        threeLayout->addLayout(threeOptions);
+        threeStatus_ = new QLabel(QStringLiteral("확정 정합과 3D 투영 결과를 불러옵니다."));
+        threeStatus_->setWordWrap(true);
+        threeLayout->addWidget(threeStatus_);
+        threeView_ = new MapDamage3DView;
+        threeLayout->addWidget(threeView_, 1);
+        views_->addTab(threePage_, QStringLiteral("3D 손상 검토"));
+        connect(views_, &QTabWidget::currentChanged, this, [this] { refresh3D(true); });
+        connect(show3DCloud_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCloud);
+        connect(show3DCameras_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCameras);
+        connect(show3DFrustum_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowFrustum);
+        connect(wire3D_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setWireframe);
+        connect(camera3D_, &QComboBox::currentIndexChanged, this, [this] {
+            threeView_->setSelectedCamera(camera3D_->currentData().toString());
+        });
+        connect(fit3D, &QPushButton::clicked, threeView_, &MapDamage3DView::fit);
+        threeView_->damagePicked = [this](const QString &id) {
+            auto findRow = [this, &id] {
+                for (int row = 0; row < items_->rowCount(); ++row)
+                    if (items_->item(row, 0) && items_->item(row, 0)->data(Qt::UserRole).toString() == id)
+                        return row;
+                return -1;
+            };
+            int row = findRow();
+            if (row < 0 && !isUnroll() && drawings_->count() > 0) {
+                drawings_->setCurrentRow(0);
+                row = findRow();
+            }
+            if (row >= 0) {
+                items_->selectRow(row);
+                items_->scrollToItem(items_->item(row, 0));
+            }
+        };
+        split->addWidget(views_);
 
         auto *right = new QWidget;
         auto *rightLayout = new QVBoxLayout(right);
@@ -705,10 +766,15 @@ public:
                 updateReviewInfo();
             }
             if (drawings_->currentItem()) refreshView(false);
+            refresh3DSelection();
         });
         connect(items_, &QTableWidget::cellDoubleClicked, this, [this](int row) {
             if (row < 0 || !drawings_->currentItem() || !items_->item(row, 0)) return;
             const QString objectId = items_->item(row, 0)->data(Qt::UserRole).toString();
+            if (views_->currentWidget() == threePage_) {
+                threeView_->focusDamage(objectId);
+                return;
+            }
             if (isUnroll()) {
                 QRectF bounds; bool hasPoint = false;
                 const auto *sheet = engine_.unrollSheet(currentPart());
@@ -748,10 +814,17 @@ public:
             }
             if (hasPoint) view_->fitInView(bounds.adjusted(-0.2, -0.2, 0.2, 0.2), Qt::KeepAspectRatio);
         });
-        rightLayout->addWidget(items_, 1);
+        items_->setMinimumHeight(220);
+        rightLayout->addWidget(items_, 2);
+        auto *detailScroll = new QScrollArea;
+        detailScroll->setWidgetResizable(true);
+        detailScroll->setFrameShape(QFrame::NoFrame);
+        auto *detailPanel = new QWidget;
+        auto *detailLayout = new QVBoxLayout(detailPanel);
+        detailLayout->setContentsMargins(0, 6, 0, 0);
         auto *quantityNote = new QLabel(QStringLiteral("* 두께는 영상 추정치이며 실측 개구폭이 아닙니다."));
         quantityNote->setWordWrap(true);
-        rightLayout->addWidget(quantityNote);
+        detailLayout->addWidget(quantityNote);
         auto *groupBox = new QGroupBox(QStringLiteral("손상 묶기"));
         auto *groupLayout = new QHBoxLayout(groupBox);
         auto *duplicate = new QPushButton(QStringLiteral("동일 손상"));
@@ -765,7 +838,7 @@ public:
         auto *ungroup = new QPushButton(QStringLiteral("묶음 해제"));
         connect(ungroup, &QPushButton::clicked, this, [this] { ungroupSelected(); });
         groupLayout->addWidget(ungroup);
-        rightLayout->addWidget(groupBox);
+        detailLayout->addWidget(groupBox);
         auto *reviewBox = new QGroupBox(QStringLiteral("투영 판정"));
         auto *reviewLayout = new QVBoxLayout(reviewBox);
         reviewInfo_ = new QLabel(QStringLiteral("손상을 선택하십시오."));
@@ -779,7 +852,7 @@ public:
             });
             decisionRow->addWidget(button);
         }
-        reviewLayout->addLayout(decisionRow); rightLayout->addWidget(reviewBox);
+        reviewLayout->addLayout(decisionRow); detailLayout->addWidget(reviewBox);
         auto *exportBox = new QGroupBox(QStringLiteral("내보내기"));
         auto *exportLayout = new QVBoxLayout(exportBox);
         auto *exportButton = new QPushButton(QStringLiteral("부재 망도 PDF·물량표"));
@@ -794,7 +867,10 @@ public:
         auto *jsonButton = new QPushButton(QStringLiteral("전체 3D 손상 JSON"));
         connect(jsonButton, &QPushButton::clicked, this, [this] { exportModelDamageJson(); });
         exportLayout->addWidget(jsonButton);
-        rightLayout->addWidget(exportBox);
+        detailLayout->addWidget(exportBox);
+        detailLayout->addStretch();
+        detailScroll->setWidget(detailPanel);
+        rightLayout->addWidget(detailScroll, 1);
         split->addWidget(right);
         split->setStretchFactor(0, 0); split->setStretchFactor(1, 1); split->setStretchFactor(2, 0);
         split->setSizes({230, 760, 650});
@@ -804,6 +880,8 @@ public:
             "QMainWindow,QWidget { background:#f4f7f8; color:#173044; font-size:14px; }"
             "QLabel#title { background:#243b4e; color:white; font-size:22px; font-weight:700; padding:18px 22px; }"
             "QListWidget,QTableWidget,QGraphicsView { background:white; border:1px solid #cbd6db; }"
+            "QTabBar::tab { background:#e7eef0; border:1px solid #cbd6db; padding:8px 15px; }"
+            "QTabBar::tab:selected { background:white; color:#0f766e; border-bottom:3px solid #0f766e; font-weight:bold; }"
             "QListWidget::item:selected,QTableWidget::item:selected { background:#b8e9dc; color:#143b34; }"
             "QPushButton,QComboBox { background:white; border:1px solid #b9cbd0; padding:7px 12px; }"
             "QPushButton:hover { background:#e6f2ef; }"
@@ -812,6 +890,14 @@ public:
     }
 
     void runForBatch() { runProjection(false); }
+    void show3DForCapture(bool overlays) {
+        views_->setCurrentWidget(threePage_);
+        if (overlays) {
+            show3DCloud_->setChecked(true);
+            show3DCameras_->setChecked(true);
+            show3DFrustum_->setChecked(true);
+        }
+    }
     void setMode(const QString &mode) { mode_->setCurrentIndex(mode == QStringLiteral("unroll") ? 1 : 0); }
     void exportForBatch(const QString &part, const QString &path) { writePartPdf(part, path); }
     bool exportHtmlForBatch(const QString &part, const QString &path) { return writePartHtml(part, path); }
@@ -848,6 +934,7 @@ private:
                 QStringLiteral("검토 확정된 모델 정합 결과가 있어야 망도 작업을 시작할 수 있습니다."));
             return false;
         }
+        modelRoot_ = root;
         QString error;
         if (!engine_.load(root, &error)) {
             QMessageBox::warning(this, QStringLiteral("모델·도면 읽기 실패"), error); return false;
@@ -878,6 +965,78 @@ private:
         }
         refreshParts();
         updateReviewInfo();
+        refresh3D(true);
+    }
+
+    void refresh3D(bool reload) {
+        if (!threeView_ || views_->currentWidget() != threePage_) return;
+        if (projectDb_.isEmpty() || modelRoot_.isEmpty() || dataset_->currentIndex() < 0) {
+            threeStatus_->setText(QStringLiteral("프로젝트와 데이터 세트를 선택하십시오."));
+            return;
+        }
+        const QString datasetId = dataset_->currentData().toString();
+        const bool first3DView = loaded3DProject_ != projectDb_ || loaded3DDataset_ != datasetId;
+        if (reload || loaded3DRun_ != batch_.runId || loaded3DDataset_ != datasetId ||
+            loaded3DProject_ != projectDb_) {
+            QString error;
+            QApplication::setOverrideCursor(Qt::WaitCursor);
+            const bool ok = threeView_->load(projectDb_, inspectionId_, datasetId, modelRoot_, batch_, &error);
+            QApplication::restoreOverrideCursor();
+            if (!ok) { threeStatus_->setText(QStringLiteral("3D 모델 읽기 실패: ") + error); return; }
+            loaded3DRun_ = batch_.runId;
+            loaded3DDataset_ = datasetId;
+            loaded3DProject_ = projectDb_;
+            const auto names = threeView_->cameraNames();
+            const auto ids = threeView_->cameraIds();
+            {
+                const QSignalBlocker blocker(camera3D_);
+                camera3D_->clear();
+                for (int i = 0; i < names.size(); ++i) camera3D_->addItem(names[i], ids[i]);
+            }
+            camera3D_->setEnabled(!names.isEmpty());
+            show3DCameras_->setEnabled(!names.isEmpty());
+            show3DFrustum_->setEnabled(!names.isEmpty());
+            if (show3DCloud_->isChecked()) threeView_->setShowCloud(true);
+            if (show3DCameras_->isChecked()) threeView_->setShowCameras(true);
+            if (show3DFrustum_->isChecked()) threeView_->setShowFrustum(true);
+        }
+        const int projected = std::count_if(batch_.items.cbegin(), batch_.items.cend(),
+            [](const auto &item) { return item.status == QStringLiteral("PROJECTED") &&
+                                            item.reviewState != QStringLiteral("DEFERRED"); });
+        threeStatus_->setText(threeView_->stale() ?
+            QStringLiteral("정합 결과가 변경되었습니다. 3D 손상을 표시하려면 손상 3D 투영을 다시 실행하십시오.") :
+            batch_.runId.isEmpty() ? QStringLiteral("투영 결과가 없습니다. 손상 3D 투영을 실행하십시오.") :
+            QStringLiteral("모델 좌표계 · 투영 손상 %1건 · 정합 %2")
+                .arg(projected).arg(batch_.registrationId.left(8)));
+        refresh3DParts();
+        refresh3DSelection();
+        if (first3DView) threeView_->fit();
+    }
+
+    void refresh3DParts() {
+        if (!threeView_ || views_->currentWidget() != threePage_) return;
+        QStringList parts;
+        if (isUnroll()) {
+            if (const auto *sheet = engine_.unrollSheet(currentPart())) parts = sheet->parts;
+        } else if (!currentPart().startsWith(QStringLiteral("__")) && !currentPart().isEmpty()) {
+            parts.append(currentPart());
+        }
+        threeView_->setParts(parts);
+    }
+
+    void refresh3DSelection() {
+        if (!threeView_ || views_->currentWidget() != threePage_) return;
+        threeView_->setSelectedDamages(selectedDamageIds());
+        const ProjectedDamage *item = reviewItem();
+        if (!item && items_->rowCount() > 0 && items_->item(0, 0)) {
+            const QString id = items_->item(0, 0)->data(Qt::UserRole).toString();
+            const auto found = std::find_if(batch_.items.cbegin(), batch_.items.cend(),
+                [&](const auto &candidate) { return candidate.objectId == id; });
+            if (found != batch_.items.cend()) item = &*found;
+        }
+        if (!item) return;
+        const int camera = camera3D_->findData(item->imageId);
+        if (camera >= 0) camera3D_->setCurrentIndex(camera);
     }
 
     void groupSelected(const QString &kind) {
@@ -1110,6 +1269,19 @@ private:
         int row = 0;
         for (int i = 0; i < parts_->count(); ++i)
             if (parts_->item(i)->data(Qt::UserRole).toString() == previous) { row = i; break; }
+        if (previous.isEmpty() && !batch_.items.isEmpty()) {
+            for (int i = 0; i < parts_->count(); ++i) {
+                const QString part = parts_->item(i)->data(Qt::UserRole).toString();
+                if (std::any_of(batch_.items.cbegin(), batch_.items.cend(), [&](const auto &item) {
+                    if (item.status != QStringLiteral("PROJECTED")) return false;
+                    if (isUnroll()) {
+                        const auto *sheet = engine_.unrollSheet(part);
+                        return sheet && sheet->parts.contains(item.partId);
+                    }
+                    return item.partId == part;
+                })) { row = i; break; }
+            }
+        }
         if (parts_->count() > 0) parts_->setCurrentRow(row);
         const int done = std::count_if(batch_.items.cbegin(), batch_.items.cend(),
             [](const auto &item) { return item.status == QStringLiteral("PROJECTED"); });
@@ -1432,7 +1604,8 @@ private:
         statusBar()->showMessage(QStringLiteral("PDF 초안 출력: ") + path, 6000);
     }
 
-    QString projectDb_, inspectionId_;
+    QString projectDb_, inspectionId_, modelRoot_;
+    QString loaded3DRun_, loaded3DDataset_, loaded3DProject_;
     QString reviewObjectId_;
     InspectionMapEngine engine_;
     ProjectionBatch batch_;
@@ -1441,6 +1614,13 @@ private:
     QLabel *reviewInfo_ = nullptr;
     QListWidget *parts_ = nullptr, *drawings_ = nullptr;
     QTableWidget *items_ = nullptr;
+    QTabWidget *views_ = nullptr;
+    QWidget *threePage_ = nullptr;
+    MapDamage3DView *threeView_ = nullptr;
+    QLabel *threeStatus_ = nullptr;
+    QCheckBox *show3DCloud_ = nullptr, *show3DCameras_ = nullptr;
+    QCheckBox *show3DFrustum_ = nullptr, *wire3D_ = nullptr;
+    QComboBox *camera3D_ = nullptr;
     QGraphicsScene *scene_ = nullptr;
     DrawingView *view_ = nullptr;
 };
@@ -1454,11 +1634,16 @@ int main(int argc, char *argv[]) {
     const int captureIndex = args.indexOf(QStringLiteral("--capture-ui"));
     const int exportIndex = args.indexOf(QStringLiteral("--export-part"));
     const int outputIndex = args.indexOf(QStringLiteral("--output"));
+    const bool capture3D = args.contains(QStringLiteral("--capture-3d"));
+    const bool capture3DOverlays = args.contains(QStringLiteral("--capture-3d-overlays"));
     MapWindow window(projectIndex >= 0 && projectIndex + 1 < args.size() ? args[projectIndex + 1] : QString(),
                      inspectionIndex >= 0 && inspectionIndex + 1 < args.size() ? args[inspectionIndex + 1] : QString());
     const int modeIndex = args.indexOf(QStringLiteral("--mode"));
     if (modeIndex >= 0 && modeIndex + 1 < args.size()) window.setMode(args[modeIndex + 1]);
     window.show();
+    if (capture3D) QTimer::singleShot(0, &window, [&window, capture3DOverlays] {
+        window.show3DForCapture(capture3DOverlays);
+    });
     if (args.contains(QStringLiteral("--run-projection"))) {
         QTimer::singleShot(0, &window, [&window, args, captureIndex, exportIndex, outputIndex] {
             window.runForBatch();
@@ -1475,7 +1660,7 @@ int main(int argc, char *argv[]) {
     }
     else if (captureIndex >= 0 && captureIndex + 1 < args.size()) {
         const QString path = args[captureIndex + 1];
-        QTimer::singleShot(800, &window, [&window, path] {
+        QTimer::singleShot(capture3D ? 4500 : 800, &window, [&window, path] {
             window.grab().save(path);
             QApplication::quit();
         });
