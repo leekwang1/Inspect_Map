@@ -119,6 +119,27 @@ int main(int argc, char *argv[]) {
     if (DamageStore::setReviews(path, images[0].resultId, invalid, &error) ||
         !DamageStore::objects(path, images[0].resultId, &objects, &error) ||
         objects[0].reviewState != QStringLiteral("REJECTED")) return 19;
+    QList<DamageObject> secondObjects;
+    if (!DamageStore::objects(path, images[1].resultId, &secondObjects, &error) ||
+        secondObjects.isEmpty()) return 26;
+    const QList<DamageReviewBatch> multiple{
+        {images[0].resultId, {{objectId, QStringLiteral("ACCEPTED"), {}, QStringLiteral("batch-first")}}},
+        {images[1].resultId, {{secondObjects[0].id, QStringLiteral("HOLD"), {}, QStringLiteral("batch-second")}}}
+    };
+    if (!DamageStore::setReviewBatches(path, multiple, &error) ||
+        !DamageStore::objects(path, images[0].resultId, &objects, &error) ||
+        !DamageStore::objects(path, images[1].resultId, &secondObjects, &error) ||
+        objects[0].reviewState != QStringLiteral("ACCEPTED") ||
+        secondObjects[0].reviewState != QStringLiteral("HOLD") ||
+        !secondObjects[0].reviewConfirmed) return 27;
+    const QList<DamageReviewBatch> invalidMultiple{
+        {images[0].resultId, {{objectId, QStringLiteral("REJECTED"), {}, {}}}},
+        {images[1].resultId, {{QStringLiteral("missing-object"), QStringLiteral("ACCEPTED"), {}, {}}}}
+    };
+    error.clear();
+    if (DamageStore::setReviewBatches(path, invalidMultiple, &error) ||
+        !DamageStore::objects(path, images[0].resultId, &objects, &error) ||
+        objects[0].reviewState != QStringLiteral("ACCEPTED")) return 28;
     const QString firstResult = images[0].resultId;
     if (!DamageStore::importFolder(path, datasetId, folder, &report, &error) ||
         report.images != files.size() || !DamageStore::images(path, datasetId, &images, &error) ||

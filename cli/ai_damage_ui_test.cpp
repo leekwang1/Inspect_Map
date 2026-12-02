@@ -3,54 +3,67 @@
 #undef main
 
 #include <QTemporaryDir>
+#include <QAbstractButton>
+#include <QImage>
+#include <QJsonDocument>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QUuid>
 
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
-    if (argc < 3) return 1;
-    const QString sourceDb = QString::fromLocal8Bit(argv[1]);
-    const QString jsonFolder = QString::fromLocal8Bit(argv[2]);
+    if (argc < 2) return 1;
+    const QString jsonFolder = QString::fromLocal8Bit(argv[1]);
     QTemporaryDir temp;
     if (!temp.isValid()) return 2;
-    const QString dbPath = QDir(temp.path()).filePath(QStringLiteral("project.sqlite"));
-    if (!QFile::copy(sourceDb, dbPath)) return 3;
+    QString error;
+    if (!ProjectStore::create(temp.path(), QStringLiteral("UI test"), &error)) return 3;
+    const QString dbPath = ProjectStore::databasePath(temp.path());
+    if (!ConversionCore::ensureSchema(dbPath, &error) || !DamageStore::ensureSchema(dbPath, &error)) return 4;
+    const QString imagePath = QDir(temp.path()).filePath(QStringLiteral("image.png"));
+    QImage image(4000, 3000, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    if (!image.save(imagePath)) return 5;
+    const QStringList files = QDir(jsonFolder).entryList({QStringLiteral("*.json")}, QDir::Files);
+    if (files.size() < 3) return 6;
+    const QString datasetId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     {
         const QString connection = QStringLiteral("ui-smoke");
         {
             auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
             db.setDatabaseName(dbPath);
-            if (!db.open()) return 4;
-            const QDir sourceDir = QFileInfo(sourceDb).absoluteDir();
-            for (const auto &entry : {qMakePair(QStringLiteral("image"), QStringLiteral("raw_path")),
-                                      qMakePair(QStringLiteral("image_variant"), QStringLiteral("storage_path"))}) {
-                QSqlQuery rows(db);
-                if (!rows.exec(QStringLiteral("SELECT rowid,%1 FROM %2").arg(entry.second, entry.first))) return 5;
-                QList<QPair<qint64, QString>> paths;
-                while (rows.next()) {
-                    const QString path = rows.value(1).toString();
-                    if (!QFileInfo(path).isAbsolute()) paths.append({rows.value(0).toLongLong(), sourceDir.filePath(path)});
-                }
-                rows.finish();
-                QSqlQuery update(db);
-                if (!update.prepare(QStringLiteral("UPDATE %1 SET %2=? WHERE rowid=?")
-                    .arg(entry.first, entry.second))) return 6;
-                for (const auto &path : paths) {
-                    update.bindValue(0, path.second);
-                    update.bindValue(1, path.first);
-                    if (!update.exec()) return 7;
-                }
+            if (!db.open()) return 7;
+            QSqlQuery query(db);
+            query.prepare(QStringLiteral("INSERT INTO dataset VALUES(?,?,?,?,?,?,?)"));
+            for (const auto &value : QVariantList{datasetId, QVariant(), QStringLiteral("Images"),
+                 QStringLiteral("IMAGE_FOLDER"), jsonFolder, QStringLiteral("IMPORTED"), QStringLiteral("2026-01-01")})
+                query.addBindValue(value);
+            if (!query.exec()) return 8;
+            for (const auto &name : files) {
+                QFile file(QDir(jsonFolder).filePath(name));
+                if (!file.open(QIODevice::ReadOnly)) return 9;
+                const auto source = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("image")).toObject();
+                QString displayName = source.value(QStringLiteral("file")).toString();
+                displayName.replace(QStringLiteral("_undistorted.jpg"), QStringLiteral(".JPG"), Qt::CaseInsensitive);
+                query.prepare(QStringLiteral("INSERT INTO image "
+                    "(image_id,dataset_id,source_identifier,raw_path,width,height,include_state,display_name) "
+                    "VALUES(?,?,?,?,?,?,?,?)"));
+                for (const auto &value : QVariantList{
+                     QUuid::createUuid().toString(QUuid::WithoutBraces), datasetId,
+                     displayName, imagePath, source.value(QStringLiteral("width")).toInt(),
+                     source.value(QStringLiteral("height")).toInt(), QStringLiteral("INCLUDED"), displayName})
+                    query.addBindValue(value);
+                if (!query.exec()) return 10;
             }
             db.close();
         }
         QSqlDatabase::removeDatabase(connection);
     }
-    QString error;
     QList<DamageDataset> datasets;
-    if (!DamageStore::datasets(dbPath, {}, &datasets, &error) || datasets.isEmpty()) return 8;
+    if (!DamageStore::datasets(dbPath, {}, &datasets, &error) || datasets.isEmpty()) return 11;
     DamageImportReport report;
     if (!DamageStore::importFolder(dbPath, datasets.first().id, jsonFolder, &report, &error) || report.images < 2)
-        return 9;
+        return 12;
 
     DamageWindow window(dbPath, {});
     window.setAttribute(Qt::WA_DontShowOnScreen);
@@ -132,6 +145,36 @@ int main(int argc, char *argv[]) {
             !view->scene()->selectedItems().isEmpty() || objects->currentRow() != -1) {
             app.exit(20); return;
         }
+        QPushButton *batchSave = nullptr;
+        for (auto *button : window.findChildren<QPushButton *>())
+            if (button->text().startsWith(QStringLiteral("선택 영상 검토 저장"))) batchSave = button;
+        if (!batchSave || images->selectionMode() != QAbstractItemView::ExtendedSelection ||
+            images->rowCount() < 3) { app.exit(21); return; }
+        images->selectRow(1);
+        images->selectionModel()->select(images->model()->index(2, 0),
+            QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        if (images->selectionModel()->selectedRows().size() != 2 || !batchSave->isEnabled()) {
+            app.exit(22); return;
+        }
+        QTimer::singleShot(0, [] {
+            for (auto *widget : QApplication::topLevelWidgets()) {
+                auto *dialog = qobject_cast<QMessageBox *>(widget);
+                if (dialog && dialog->isVisible() &&
+                    dialog->windowTitle() == QStringLiteral("선택 영상 검토 저장")) {
+                    dialog->button(QMessageBox::Yes)->click();
+                    return;
+                }
+            }
+        });
+        batchSave->click();
+        QList<DamageImage> after;
+        QString checkError;
+        if (!DamageStore::images(dbPath, datasets.first().id, &after, &checkError) ||
+            after.size() < 3) { app.exit(23); return; }
+        if (after[1].pendingReviewCount != 0 || after[2].pendingReviewCount != 0) {
+            app.exit(24); return;
+        }
+        if (batchSave->isEnabled()) { app.exit(25); return; }
         app.exit(0);
     });
     return app.exec();

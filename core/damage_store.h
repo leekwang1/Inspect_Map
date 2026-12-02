@@ -54,6 +54,11 @@ struct DamageReview {
     QString note;
 };
 
+struct DamageReviewBatch {
+    QString resultId;
+    QList<DamageReview> reviews;
+};
+
 class DamageStore {
 public:
     static bool ensureSchema(const QString &projectDb, QString *error);
@@ -69,6 +74,8 @@ public:
                           const QString &state, const QString &type, const QString &note, QString *error);
     static bool setReviews(const QString &projectDb, const QString &resultId,
                            const QList<DamageReview> &reviews, QString *error);
+    static bool setReviewBatches(const QString &projectDb,
+                                 const QList<DamageReviewBatch> &batches, QString *error);
     static bool addObject(const QString &projectDb, const QString &resultId,
                           const QString &type, const QJsonArray &bbox, QString *error);
 };

@@ -172,4 +172,4 @@ add_custom_command(TARGET AIDamageUiTest POST_BUILD COMMAND ${CMAKE_COMMAND} -E 
     $<TARGET_FILE:OpenCVWorld> $<TARGET_FILE_DIR:AIDamageUiTest>)
 deploy_qt_runtime(AIDamageUiTest)
 add_test(NAME damage_ui_review_switch COMMAND AIDamageUiTest
-    "${CMAKE_SOURCE_DIR}/Test/Project/project.sqlite" "${CMAKE_SOURCE_DIR}/Test/Data/detect/json")
+    "${CMAKE_SOURCE_DIR}/Test/Data/detect/json")

@@ -25,10 +25,12 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRubberBand>
+#include <QSaveFile>
 #include <QScrollBar>
 #include <QSet>
 #include <QSignalBlocker>
@@ -99,6 +101,20 @@ QPainterPath boxPath(const QJsonArray &box) {
     if (box.size() == 4) path.addRect(QRectF(QPointF(box[0].toDouble(), box[1].toDouble()),
                                       QPointF(box[2].toDouble(), box[3].toDouble())).normalized());
     return path;
+}
+void forEachObjectPath(const DamageObject &object,
+                       const std::function<void(const QPainterPath &, bool)> &draw) {
+    bool drawn = false;
+    const auto geometry = object.geometry;
+    for (const auto &region : geometry.value(QStringLiteral("regions")).toArray()) {
+        const auto path = polygonPath(region.toObject().value(QStringLiteral("polygon")).toArray());
+        if (!path.isEmpty()) { draw(path, true); drawn = true; }
+    }
+    const auto polygon = polygonPath(geometry.value(QStringLiteral("polygon")).toArray());
+    if (!polygon.isEmpty()) { draw(polygon, true); drawn = true; }
+    const auto lines = linePath(geometry.value(QStringLiteral("lines")).toArray());
+    if (!lines.isEmpty()) { draw(lines, false); drawn = true; }
+    if (!drawn) draw(boxPath(object.bbox), false);
 }
 QString groupFor(const QString &type) {
     if (type.startsWith(QStringLiteral("target_"))) return QStringLiteral("표적지");
@@ -311,9 +327,15 @@ public:
         images_->setColumnWidth(1, 58);
         images_->verticalHeader()->hide();
         images_->setSelectionBehavior(QAbstractItemView::SelectRows);
-        images_->setSelectionMode(QAbstractItemView::SingleSelection);
+        images_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         images_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         leftLayout->addWidget(images_, 1);
+        batchSave_ = new QPushButton(QStringLiteral("선택 영상 검토 저장 (0장)"));
+        batchSave_->setEnabled(false);
+        leftLayout->addWidget(batchSave_);
+        exportOverlays_ = new QPushButton(QStringLiteral("선택 영상 중첩 이미지 저장 (0장)"));
+        exportOverlays_->setEnabled(false);
+        leftLayout->addWidget(exportOverlays_);
         split->addWidget(left);
 
         auto *center = new QWidget;
@@ -422,6 +444,9 @@ public:
         connect(import, &QPushButton::clicked, this, [this] { importResults(); });
         connect(dataset_, &QComboBox::currentIndexChanged, this, [this] { refreshImages(); });
         connect(images_, &QTableWidget::currentCellChanged, this, [this](int row) { showImage(row); });
+        connect(images_, &QTableWidget::itemSelectionChanged, this, [this] { updateBatchSaveButton(); });
+        connect(batchSave_, &QPushButton::clicked, this, [this] { saveSelectedImageReviews(); });
+        connect(exportOverlays_, &QPushButton::clicked, this, [this] { saveSelectedOverlayImages(); });
         connect(objects_, &QTableWidget::currentCellChanged, this, [this](int row) { selectObject(row); });
         connect(objects_, &QTableWidget::itemSelectionChanged, this, [this] {
             selectObject(objects_->currentRow());
@@ -649,7 +674,7 @@ private:
     }
     void drawObject(const DamageObject &object, int row) {
         const QColor color = colorFor(object);
-        auto addPath = [&](const QPainterPath &path, bool filled) {
+        forEachObjectPath(object, [&](const QPainterPath &path, bool filled) {
             if (path.isEmpty()) return;
             QPen pen(color, 2);
             pen.setCosmetic(true);
@@ -660,19 +685,7 @@ private:
             item->setData(0, row);
             item->setFlag(QGraphicsItem::ItemIsSelectable);
             item->setZValue(1);
-        };
-        const auto geometry = object.geometry;
-        bool drawn = false;
-        const auto regions = geometry.value(QStringLiteral("regions")).toArray();
-        for (const auto &region : regions) {
-            const auto path = polygonPath(region.toObject().value(QStringLiteral("polygon")).toArray());
-            if (!path.isEmpty()) { addPath(path, true); drawn = true; }
-        }
-        const auto polygon = polygonPath(geometry.value(QStringLiteral("polygon")).toArray());
-        if (!polygon.isEmpty()) { addPath(polygon, true); drawn = true; }
-        const auto lines = linePath(geometry.value(QStringLiteral("lines")).toArray());
-        if (!lines.isEmpty()) { addPath(lines, false); drawn = true; }
-        if (!drawn) addPath(boxPath(object.bbox), false);
+        });
     }
     void selectObject(int row) {
         for (auto *highlight : selectionHighlights_) {
@@ -788,6 +801,43 @@ private:
         updateSaveButton();
         if (refreshNeeded) refreshObjects();
     }
+    bool collectImageReviews(int imageRow, DamageReviewBatch *batch, int *proposals,
+                             int *edits, QString *error) const {
+        if (!batch || imageRow < 0 || imageRow >= imagesData_.size() ||
+            imagesData_[imageRow].resultId.isEmpty()) return false;
+        batch->resultId = imagesData_[imageRow].resultId;
+        batch->reviews.clear();
+        QList<DamageObject> all;
+        if (!DamageStore::objects(projectDb_, batch->resultId, &all, error)) return false;
+        const auto pending = drafts_.value(batch->resultId);
+        for (const auto &object : all) {
+            const auto draft = pending.value(object.id);
+            if (!draft.objectId.isEmpty()) {
+                batch->reviews.append(draft);
+                if (edits) ++*edits;
+            } else if (!object.reviewConfirmed && !object.type.startsWith(QStringLiteral("target_"))) {
+                batch->reviews.append({object.id, object.reviewState, object.overrideType, object.note});
+                if (proposals) ++*proposals;
+            }
+        }
+        return true;
+    }
+    void updateBatchSaveButton() {
+        int selected = 0, ready = 0;
+        for (const auto &index : images_->selectionModel()->selectedRows()) {
+            const int row = index.row();
+            if (row < 0 || row >= imagesData_.size()) continue;
+            ++selected;
+            const auto &image = imagesData_[row];
+            if (!image.resultId.isEmpty() &&
+                (image.pendingReviewCount > 0 || !drafts_.value(image.resultId).isEmpty())) ++ready;
+        }
+        batchSave_->setEnabled(ready > 0);
+        batchSave_->setText(QStringLiteral("선택 영상 검토 저장 (%1장)").arg(selected));
+        batchSave_->setToolTip(QStringLiteral("선택 %1장 · 저장할 판정이 있는 영상 %2장").arg(selected).arg(ready));
+        exportOverlays_->setEnabled(selected > 0);
+        exportOverlays_->setText(QStringLiteral("선택 영상 중첩 이미지 저장 (%1장)").arg(selected));
+    }
     void updateSaveButton() {
         const int imageRow = images_->currentRow();
         const QString resultId = imageRow >= 0 && imageRow < imagesData_.size() ?
@@ -812,33 +862,141 @@ private:
         saveReview_->setEnabled(pendingReview > 0 || changed > 0);
         saveReview_->setText(QStringLiteral("현재 영상 검토 저장"));
         saveReview_->setToolTip(QStringLiteral("검토 필요 %1건 · 변경 %2건").arg(pendingReview).arg(changed));
+        updateBatchSaveButton();
     }
     void saveImageReviews() {
         const int imageRow = images_->currentRow();
         if (imageRow < 0 || imageRow >= imagesData_.size()) return;
-        const QString resultId = imagesData_[imageRow].resultId;
-        const auto pending = drafts_.value(resultId);
         QString error;
-        QList<DamageObject> all;
-        if (!DamageStore::objects(projectDb_, resultId, &all, &error)) {
+        DamageReviewBatch batch;
+        if (!collectImageReviews(imageRow, &batch, nullptr, nullptr, &error)) {
             QMessageBox::warning(this, QStringLiteral("검토 저장 실패"), error); return;
         }
-        QList<DamageReview> reviews;
-        for (const auto &object : all) {
-            const auto draft = pending.value(object.id);
-            if (draft.objectId.isEmpty() &&
-                (object.reviewConfirmed || object.type.startsWith(QStringLiteral("target_")))) continue;
-            reviews.append(draft.objectId.isEmpty() ? DamageReview{object.id, object.reviewState,
-                object.overrideType, object.note} : draft);
-        }
-        if (reviews.isEmpty()) return;
-        if (!DamageStore::setReviews(projectDb_, resultId, reviews, &error)) {
+        if (batch.reviews.isEmpty()) return;
+        if (!DamageStore::setReviews(projectDb_, batch.resultId, batch.reviews, &error)) {
             QMessageBox::warning(this, QStringLiteral("검토 저장 실패"), error); return;
         }
-        drafts_.remove(resultId);
+        drafts_.remove(batch.resultId);
         imagesData_[imageRow].pendingReviewCount = 0;
         refreshObjects();
-        statusBar()->showMessage(QStringLiteral("현재 영상의 검토 %1건을 저장했습니다.").arg(reviews.size()), 4000);
+        updateSaveButton();
+        statusBar()->showMessage(QStringLiteral("현재 영상의 검토 %1건을 저장했습니다.").arg(batch.reviews.size()), 4000);
+    }
+    void saveSelectedImageReviews() {
+        QList<int> selectedRows;
+        for (const auto &index : images_->selectionModel()->selectedRows())
+            if (index.row() >= 0 && index.row() < imagesData_.size()) selectedRows.append(index.row());
+        std::sort(selectedRows.begin(), selectedRows.end());
+        if (selectedRows.isEmpty()) return;
+        QList<DamageReviewBatch> batches;
+        QList<int> savedRows;
+        int proposals = 0, edits = 0, noResult = 0, unchanged = 0;
+        QString error;
+        for (const int row : selectedRows) {
+            if (imagesData_[row].resultId.isEmpty()) { ++noResult; continue; }
+            DamageReviewBatch batch;
+            if (!collectImageReviews(row, &batch, &proposals, &edits, &error)) {
+                QMessageBox::warning(this, QStringLiteral("검토 저장 실패"), error); return;
+            }
+            if (batch.reviews.isEmpty()) { ++unchanged; continue; }
+            batches.append(std::move(batch));
+            savedRows.append(row);
+        }
+        if (batches.isEmpty()) return;
+        const QString message = QStringLiteral(
+            "선택 영상 %1장 중 %2장의 손상 %3건을 검토 확정합니다.\n\n"
+            "수정한 판정 %4건 · 수정하지 않은 기본 제안 %5건\n"
+            "탐지 결과 없음 %6장 · 이미 확정되어 변경 없음 %7장\n\n"
+            "기본 제안도 확정되어 다음 투영 단계의 채택 손상에 반영됩니다. 계속하시겠습니까?")
+            .arg(selectedRows.size()).arg(batches.size()).arg(proposals + edits)
+            .arg(edits).arg(proposals).arg(noResult).arg(unchanged);
+        if (QMessageBox::question(this, QStringLiteral("선택 영상 검토 저장"), message,
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        if (!DamageStore::setReviewBatches(projectDb_, batches, &error)) {
+            QMessageBox::warning(this, QStringLiteral("검토 저장 실패"), error); return;
+        }
+        for (const int row : savedRows) {
+            drafts_.remove(imagesData_[row].resultId);
+            imagesData_[row].pendingReviewCount = 0;
+        }
+        refreshObjects();
+        updateSaveButton();
+        statusBar()->showMessage(QStringLiteral("선택 영상 %1장 · 손상 %2건의 검토를 저장했습니다.")
+            .arg(batches.size()).arg(proposals + edits), 6000);
+    }
+    void saveSelectedOverlayImages() {
+        QList<int> rows;
+        for (const auto &index : images_->selectionModel()->selectedRows())
+            if (index.row() >= 0 && index.row() < imagesData_.size()) rows.append(index.row());
+        std::sort(rows.begin(), rows.end());
+        if (rows.isEmpty()) return;
+
+        const QString folder = QFileDialog::getExistingDirectory(this, QStringLiteral("중첩 이미지 저장 폴더"));
+        if (folder.isEmpty()) return;
+        int saved = 0, skipped = 0;
+        QStringList errors;
+        for (int index = 0; index < rows.size(); ++index) {
+            const int row = rows[index];
+            const auto &image = imagesData_[row];
+            statusBar()->showMessage(QStringLiteral("중첩 이미지 저장 중 · %1 / %2장 · %3")
+                .arg(index + 1).arg(rows.size()).arg(image.name));
+            statusBar()->repaint();
+            if (image.resultId.isEmpty()) { ++skipped; continue; }
+            QImageReader reader(image.path);
+            reader.setAutoTransform(true);
+            const QTransform orientation = imageOrientation(reader.transformation(), QSize(image.width, image.height));
+            QImage pixels = reader.read();
+            if (pixels.isNull()) {
+                errors.append(image.name + QStringLiteral(": ") + reader.errorString());
+                continue;
+            }
+            pixels = pixels.convertToFormat(QImage::Format_RGB32);
+            QList<DamageObject> objects;
+            QString error;
+            if (!DamageStore::objects(projectDb_, image.resultId, &objects, &error)) {
+                errors.append(image.name + QStringLiteral(": ") + error);
+                continue;
+            }
+            {
+                QPainter painter(&pixels);
+                painter.setRenderHint(QPainter::Antialiasing);
+                painter.setTransform(orientation);
+                for (const auto &object : objects) {
+                    const QColor color = object.reviewConfirmed &&
+                        object.reviewState == QStringLiteral("ACCEPTED") ?
+                        QColor(231, 56, 66) : QColor(120, 130, 140);
+                    painter.setPen(QPen(color, 3));
+                    painter.setBrush(QColor(color.red(), color.green(), color.blue(), 45));
+                    forEachObjectPath(object, [&](const QPainterPath &path, bool filled) {
+                        if (path.isEmpty()) return;
+                        painter.setBrush(filled ? QBrush(QColor(color.red(), color.green(), color.blue(), 45)) :
+                                                  QBrush(Qt::NoBrush));
+                        painter.drawPath(path);
+                    });
+                }
+            }
+            const QString name = QFileInfo(image.name).completeBaseName() +
+                QStringLiteral("_damage_overlay.png");
+            const QString output = QDir(folder).filePath(name);
+            if (QFileInfo::exists(output)) {
+                errors.append(name + QStringLiteral(": 이미 존재하여 건너뜀"));
+                ++skipped;
+                continue;
+            }
+            QSaveFile file(output);
+            if (!file.open(QIODevice::WriteOnly) || !pixels.save(&file, "PNG") || !file.commit()) {
+                errors.append(name + QStringLiteral(": 저장 실패 - ") + file.errorString());
+                file.cancelWriting();
+                continue;
+            }
+            ++saved;
+        }
+        QString summary = QStringLiteral("중첩 이미지 %1장 저장 · 건너뜀 %2장 · 오류 %3건\n%4")
+            .arg(saved).arg(skipped).arg(errors.size()).arg(folder);
+        if (!errors.isEmpty()) summary += QStringLiteral("\n\n") + errors.mid(0, 10).join(QLatin1Char('\n'));
+        QMessageBox::information(this, QStringLiteral("중첩 이미지 저장 완료"), summary);
+        statusBar()->showMessage(QStringLiteral("중첩 이미지 저장 완료 · %1 / %2장 · 저장 %3장 · 건너뜀 %4장 · 오류 %5건")
+            .arg(rows.size()).arg(rows.size()).arg(saved).arg(skipped).arg(errors.size()), 6000);
     }
     void addManual() {
         const int imageRow = images_->currentRow();
@@ -902,7 +1060,7 @@ private:
 
     QString projectDb_, inspectionId_;
     QLabel *projectLabel_ = nullptr, *imageSummary_ = nullptr, *detail_ = nullptr;
-    QPushButton *saveReview_ = nullptr;
+    QPushButton *saveReview_ = nullptr, *batchSave_ = nullptr, *exportOverlays_ = nullptr;
     QLineEdit *folder_ = nullptr, *note_ = nullptr;
     QComboBox *dataset_ = nullptr, *typeFilter_ = nullptr, *reviewFilter_ = nullptr, *review_ = nullptr, *type_ = nullptr;
     QTableWidget *images_ = nullptr, *objects_ = nullptr;

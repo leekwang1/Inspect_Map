@@ -368,12 +368,28 @@ bool DamageStore::setReview(const QString &projectDb, const QString &objectId,
 
 bool DamageStore::setReviews(const QString &projectDb, const QString &resultId,
                              const QList<DamageReview> &reviews, QString *error) {
-    if (resultId.isEmpty()) return false;
-    for (const auto &review : reviews) {
-        if (review.state != QStringLiteral("UNREVIEWED") && review.state != QStringLiteral("ACCEPTED") &&
-            review.state != QStringLiteral("REJECTED") && review.state != QStringLiteral("HOLD")) {
-            if (error) *error = QStringLiteral("Invalid review state.");
+    return setReviewBatches(projectDb, {{resultId, reviews}}, error);
+}
+
+bool DamageStore::setReviewBatches(const QString &projectDb,
+                                    const QList<DamageReviewBatch> &batches, QString *error) {
+    if (batches.isEmpty()) {
+        if (error) *error = QStringLiteral("No damage reviews selected.");
+        return false;
+    }
+    QSet<QString> resultIds;
+    for (const auto &batch : batches) {
+        if (batch.resultId.isEmpty() || batch.reviews.isEmpty() || resultIds.contains(batch.resultId)) {
+            if (error) *error = QStringLiteral("Invalid or duplicate damage result.");
             return false;
+        }
+        resultIds.insert(batch.resultId);
+        for (const auto &review : batch.reviews) {
+            if (review.state != QStringLiteral("UNREVIEWED") && review.state != QStringLiteral("ACCEPTED") &&
+                review.state != QStringLiteral("REJECTED") && review.state != QStringLiteral("HOLD")) {
+                if (error) *error = QStringLiteral("Invalid review state.");
+                return false;
+            }
         }
     }
     return withDb(projectDb, error, [&](QSqlDatabase &db) {
@@ -382,16 +398,18 @@ bool DamageStore::setReviews(const QString &projectDb, const QString &resultId,
         query.prepare(QStringLiteral("UPDATE damage_object SET review_state=?,override_type=?,note=?,review_confirmed=1 "
             "WHERE object_id=? AND result_id=? AND result_id IN "
             "(SELECT result_id FROM damage_result WHERE active=1)"));
-        for (const auto &review : reviews) {
-            query.bindValue(0, review.state);
-            query.bindValue(1, review.type.isNull() ? QStringLiteral("") : review.type);
-            query.bindValue(2, review.note.isNull() ? QStringLiteral("") : review.note);
-            query.bindValue(3, review.objectId);
-            query.bindValue(4, resultId);
-            if (!execute(query, error) || query.numRowsAffected() != 1) {
-                if (error && error->isEmpty()) *error = QStringLiteral("Active damage object not found.");
-                db.rollback();
-                return false;
+        for (const auto &batch : batches) {
+            for (const auto &review : batch.reviews) {
+                query.bindValue(0, review.state);
+                query.bindValue(1, review.type.isNull() ? QStringLiteral("") : review.type);
+                query.bindValue(2, review.note.isNull() ? QStringLiteral("") : review.note);
+                query.bindValue(3, review.objectId);
+                query.bindValue(4, batch.resultId);
+                if (!execute(query, error) || query.numRowsAffected() != 1) {
+                    if (error && error->isEmpty()) *error = QStringLiteral("Active damage object not found.");
+                    db.rollback();
+                    return false;
+                }
             }
         }
         if (db.commit()) return true;
