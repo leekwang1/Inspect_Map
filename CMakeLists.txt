@@ -159,8 +159,16 @@ deploy_qt_runtime(InspectionMapWorkflowTest)
 add_test(NAME inspection_map_workflow COMMAND InspectionMapWorkflowTest
     "${CMAKE_SOURCE_DIR}/Test/Project/project.sqlite" "${CMAKE_SOURCE_DIR}/Test/Data/model")
 
-add_executable(InspectionMapUiTest cli/inspection_map_ui_test.cpp)
-target_link_libraries(InspectionMapUiTest PRIVATE InspectionMapEngine InspectCore Qt6::Widgets)
+add_executable(InspectionMapUiTest cli/inspection_map_ui_test.cpp
+    apps/map_damage_3d_view.cpp apps/map_damage_3d_view.h
+    apps/lidar_preview.cpp apps/lidar_preview.h)
+target_compile_definitions(InspectionMapUiTest PRIVATE INSPECTMAP_WITH_VTK)
+target_link_libraries(InspectionMapUiTest PRIVATE InspectionMapEngine RegistrationEngine InspectCore
+    Qt6::Widgets Qt6::OpenGLWidgets VTK::RenderingCore VTK::RenderingOpenGL2
+    VTK::InteractionStyle VTK::GUISupportQt VTK::FiltersSources)
+vtk_module_autoinit(TARGETS InspectionMapUiTest MODULES ${VTK_LIBRARIES})
+add_custom_command(TARGET InspectionMapUiTest POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${VTK_RUNTIME_DLLS} $<TARGET_FILE_DIR:InspectionMapUiTest> VERBATIM)
 add_custom_command(TARGET InspectionMapUiTest POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     $<TARGET_FILE:OpenCVWorld> $<TARGET_FILE_DIR:InspectionMapUiTest>)
 deploy_qt_runtime(InspectionMapUiTest)

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InspectMap 1차 버전</title>
+<style>
+:root{font-family:"Malgun Gothic","Noto Sans KR",sans-serif;color:#183244;background:#f4f7f8}
+*{box-sizing:border-box}
+body{margin:0;line-height:1.72}
+header{background:#243b4e;color:#fff;padding:25px max(24px,calc((100vw - 1080px)/2))}
+header strong{font-size:25px}
+main{max-width:1080px;margin:auto;padding:20px 24px 72px}
+h1{font-size:26px;margin:12px 0 20px}
+h2{font-size:21px;margin:34px 0 12px;border-bottom:2px solid #b9d8d0;padding-bottom:7px}
+h3{font-size:17px;margin:25px 0 8px}
+p,ul,ol{margin:9px 0}
+li{margin:7px 0}
+a{color:#0b756d}
+code{font-family:Consolas,monospace;background:#e6eef0;padding:1px 4px;overflow-wrap:anywhere}
+pre{background:#20313d;color:#ecf4f5;padding:18px;overflow-x:auto;font-size:14px;line-height:1.55}
+pre code{background:transparent;color:inherit;padding:0}
+table{width:100%;border-collapse:collapse;background:#fff;margin:14px 0 20px}
+th,td{border:1px solid #c8d5da;padding:9px 11px;vertical-align:top;text-align:left}
+th{background:#e7eef0;min-width:110px}
+blockquote{margin:15px 0;padding:1px 18px;border-left:4px solid #0f766e;background:#e5f2ee}
+details{margin-top:45px;border-top:2px solid #b9d8d0;padding-top:12px}
+summary{cursor:pointer;color:#0e625c;font-weight:700;font-size:20px;padding:10px 0}
+@media(max-width:640px){main{padding:14px 16px 48px}header{padding:18px 16px}table{display:block;overflow-x:auto}th,td{min-width:100px}}
+@media print{body{background:#fff}header{padding:12px 24px}main{max-width:none}details>*{display:block!important}h2,h3,tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><strong>InspectMap · 1차 버전</strong></header>
+<main>
+<h1 id="inspectmap-1">InspectMap 1차 버전</h1>
+<h2 id="section">먼저 읽는 요약</h2>
+<p><strong>목표:</strong> 드론 영상에서 확인한 손상을 시설물 모델의 3D 위치에 놓고, 그 위치를 2D 외관조사망도에 표시한다. 사용자는 마지막에 부재별 망도와 물량, 전체 3D 손상 데이터를 내보낸다.</p>
+<pre><code class="language-text">드론 원본 ──영상 보정──&gt; 검토할 영상
+    LAS ──모델 정합──&gt; 모델 좌표계의 점군·카메라
+탐지 JSON ──영상별 검토──&gt; 채택된 손상
+    채택된 손상 + 카메라 + 모델 ──3D 투영──&gt; 모델 표면의 손상
+    모델 표면의 손상 ──2D 배치──&gt; 외관조사망도·물량표
+</code></pre>
+<p><strong>1차 버전의 성격:</strong> 다섯 프로그램을 사용자가 순서대로 실행하고 중간 결과를 검토한다. 전체 원클릭 자동 실행이나 검토 없는 최종 판정 시스템은 아니다.</p>
+<p><strong>최종 출력:</strong> 현재 부재의 망도 PDF·HTML과 물량 Excel, 현재 활성 투영 결과의 전체 3D 손상 JSON. 망도·물량은 현장 판단을 대체하지 않는 검토 자료다.</p>
+<h2 id="section-1">1. 실제 작업 순서</h2>
+<table>
+<thead>
+<tr>
+<th>순서</th>
+<th>프로그램</th>
+<th>사용자가 하는 일</th>
+<th>다음 단계로 넘어갈 결과</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>프로젝트 관리자</td>
+<td>프로젝트를 만들고 시설물·점검을 선택한다. 모델 폴더와 LAS 경로는 이때 등록할 수 있다.</td>
+<td>공통 <code>project.sqlite</code>와 작업 범위</td>
+</tr>
+<tr>
+<td>2</td>
+<td>데이터 변환기</td>
+<td>드론 원본을 스캔해 확인한 뒤 프로젝트에 등록한다. 카메라 프로필로 영상을 왜곡 보정한다.</td>
+<td>원본·보정 영상, 초기 카메라 pose, LAS 참조</td>
+</tr>
+<tr>
+<td>3</td>
+<td>정합 작업기</td>
+<td>점군과 모델을 자동 ICP 또는 수동 대응점으로 맞추고 방향·오차를 확인해 확정한다.</td>
+<td>확정 정합 변환과 모델 좌표계 카메라 pose</td>
+</tr>
+<tr>
+<td>4</td>
+<td>AI 손상정보 관리자</td>
+<td>오프라인 탐지 JSON을 가져오고 영상 위 형상을 검토한다. 현재 영상 또는 선택한 여러 영상의 판정을 저장한다.</td>
+<td><strong>검토 확정된 채택 손상</strong></td>
+</tr>
+<tr>
+<td>5</td>
+<td>외관망도 작성기</td>
+<td>채택 손상을 3D 투영하고 확인 필요 건을 살핀다. 망도 방식과 묶음을 검토한 뒤 내보낸다.</td>
+<td>부재 망도·물량표, 전체 3D 손상 JSON</td>
+</tr>
+</tbody>
+</table>
+<p>정합과 손상정보 검토는 서로 독립적으로 진행해도 된다. 단, <strong>손상 3D 투영을 실행하기 전에는 두 결과가 모두 준비</strong>돼 있어야 한다.</p>
+<h3 id="section-2">1-1. 프로젝트 관리자: 작업의 기준을 만든다</h3>
+<p>프로젝트 폴더에 SQLite DB를 만들고 프로젝트·시설물·점검의 관계를 기록한다. 사용자가 시설물과 점검을 선택하면 다른 프로그램을 그 범위로 열 수 있다. 선택 입력인 모델 폴더와 LAS 파일 경로는 정합 작업기에서 초기값으로 사용한다. 모듈별 현황은 DB의 실제 등록·확정·투영 상태를 읽어 보여준다. <strong>전체 실행 버튼은 현재 비활성</strong>이다.</p>
+<h3 id="section-3">1-2. 데이터 변환기: 원본을 작업 가능한 데이터로 준비한다</h3>
+<p><code>스캔</code>은 원본 폴더의 영상·초기 pose·LAS 후보를 미리 보여주며 DB에 저장하지 않는다. <code>프로젝트 등록</code>을 눌러야 데이터 세트가 만들어진다. Elios Inspector 5는 snapshot/map JSON에서 영상, 초기 카메라 pose, LAS 경로를 읽는다. 원본 영상은 프로젝트에 복사하고 LAS는 외부 파일 경로로 연결한다. 일반 이미지 폴더(DJI 사진 포함)도 등록할 수 있으나 현재 DJI pose 해석·SfM 점군 생성은 하지 않는다.</p>
+<p>보정 프로필(K/D/P)을 선택해 C++ OpenCV fisheye 보정을 실행하면 보정 JPEG를 별도 폴더에 만든다. 원본은 남고 DB에는 원본·보정 영상의 경로와 관계가 기록된다. 영상 목록·원본/보정 비교·LAS 검토는 이 단계의 확인 화면이다.</p>
+<h3 id="section-4">1-3. 정합 작업기: 점군과 카메라를 모델 좌표계에 맞춘다</h3>
+<p>LAS와 OBJ 모델을 VTK 화면에서 비교한다. 대상 부재·LAS 영역·내부/외부 표면을 좁힌 뒤, <strong>수동 대응점 3쌍 이상</strong> 또는 <strong>ICP 자동·정밀 정합</strong>을 실행한다. ICP는 0°와 수직축 기준 180° 시작 방향을 각각 계산해 표면 RMSE와 겹침률을 비교한다. <code>RigidBody</code>는 회전·이동, <code>Similarity</code>는 균일 스케일까지 추정한다.</p>
+<p>자동 추천은 확정이 아니다. 대칭 구조처럼 두 방향의 점수가 비슷하면 사용자가 촬영 위치·프러스텀과 모델의 정면을 확인해 선택한다. 후보를 저장하고 <strong>검토 확정</strong>하면 이후 사용할 정합 결과가 된다. LAS와 초기 카메라 pose가 같은 좌표계임을 확인했을 때만 카메라 pose도 모델 좌표계로 변환한다. 원본 LAS·초기 pose는 바꾸지 않는다.</p>
+<h3 id="ai">1-4. AI 손상정보 관리자: 어떤 탐지를 사용할지 결정한다</h3>
+<p>현재 AI 서버 대신 오프라인 탐지 JSON 폴더를 입력한다. JSON을 데이터 세트의 영상과 연결하고, 보정 영상 위에 탐지 선·영역·박스를 겹쳐 보여준다. LLM 표시가 <code>확실</code>인 비표적 손상은 기본 채택 <strong>제안</strong>, 그 밖은 기본 제외 <strong>제안</strong>이다. 제안만으로 확정되지는 않는다.</p>
+<p>사용자가 영상의 손상들을 채택·제외·보류한 뒤 <strong>현재 영상 검토 저장</strong> 또는 왼쪽 목록의 <code>Ctrl/Shift</code> 다중 선택과 <strong>선택 영상 검토 저장</strong>으로 확정한다. 일괄 저장 전에는 수정한 판정과 수정하지 않은 기본 제안의 건수를 보여주고 확인을 받는다. 선택 영상의 저장은 한 트랜잭션으로 처리한다. 다음 단계에는 활성 결과 중 <code>ACCEPTED</code>이고 검토 저장까지 된 손상만 전달된다.</p>
+<h3 id="d">1-5. 외관망도 작성기: 3D 손상을 망도와 결과 파일로 만든다</h3>
+<p>정합으로 얻은 카메라 위치·자세, 보정 카메라 행렬, 채택 손상을 사용해 영상 픽셀을 모델 표면의 3D 점으로 올린다. 실패하거나 한 면에 안정적으로 모이지 않는 손상은 <code>확인 필요</code>로 남긴다. 사용자는 투영 결과를 제외·보류하거나 중복 영상의 동일 손상 및 이어진 균열을 <strong>수동 묶기</strong>할 수 있다.</p>
+<p>기본 망도는 <code>map/</code>의 부재별 DXF 방향도를 배치한다. 지원되는 형상에서는 모델 면을 펼친 <strong>구간 측면 전개</strong>도 볼 수 있다. 표시할 손상에 번호를 매기고 대표 손상 기준 물량표를 만든다. 내보내기 그룹에서 부재 PDF·HTML·Excel과 전체 3D JSON을 저장한다.</p>
+<h2 id="section-5">2. 핵심 변환 세 가지</h2>
+<h3 id="a">A. 원본 영상 → 왜곡 보정 영상</h3>
+<p>렌즈 보정 프로필을 이용해 픽셀 왜곡을 바로잡는다. <strong>원본과 보정본을 별도 보관</strong>하는 이유는 탐지에 사용한 영상과 이후 3D 투영에 사용한 카메라 행렬을 추적하기 위해서다. 보정은 손상 탐지나 모델 정합을 대신하지 않는다.</p>
+<h3 id="b.las">B. LAS 좌표계 → 모델 좌표계</h3>
+<p>수동 대응점 또는 ICP가 점군을 모델에 맞추는 변환을 계산한다. 같은 원본 좌표계에 있는 카메라 pose에도 확정된 변환을 적용해야 카메라가 모델의 올바른 위치에서 영상 광선을 쏠 수 있다. <strong>점군만 맞고 카메라 pose가 맞지 않으면 손상 위치도 틀어진다.</strong></p>
+<h3 id="c.3d-2d">C. 영상 손상 → 모델 3D → 망도 2D</h3>
+<pre><code class="language-text">영상의 손상 선·경계 픽셀
+  → 보정 카메라 행렬 + 모델 좌표계 카메라 pose로 광선 생성
+  → 모델 삼각형과의 첫 교차점 = 손상의 3D 경로(XYZ)
+  → 모델 면에 대응하는 방향도 또는 전개 면 찾기
+  → 2D 망도에 손상 형상·번호·물량 표시
+</code></pre>
+<p><strong>일반 방향도</strong>는 모델 면으로 표시할 DXF를 고른 뒤, 3D 점에서 그 도면에 필요한 두 좌표축을 취한다. <strong>측면 전개도</strong>는 모델 삼각형 내 손상점의 상대 위치를 전개된 삼각형으로 옮긴다. 두 방식 모두 내부 모델 면 식별값을 사용한다. DXF에 명시적 <code>FACE_ID</code>가 없어도 지원되는 이름 규칙으로 연결할 수 있지만, <strong>모델 OBJ의 면 그룹(<code>g</code>) 자체가 없는 경우는 현재 자동 처리하지 못한다.</strong> 자세한 실패 조건은 기술 부록 C에 있다.</p>
+<h2 id="section-6">3. 출력과 1차 버전의 경계</h2>
+<table>
+<thead>
+<tr>
+<th>출력</th>
+<th>포함 범위</th>
+<th>확인할 점</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>부재 망도 PDF·물량표</td>
+<td>선택한 부재와 망도 방식</td>
+<td>번호·손상 위치·물량을 검토한 초안</td>
+</tr>
+<tr>
+<td>부재 망도 HTML</td>
+<td>선택한 부재와 망도 방식</td>
+<td>화면 밖에서도 볼 수 있는 단독 파일</td>
+</tr>
+<tr>
+<td>손상 물량 Excel</td>
+<td>선택한 부재</td>
+<td>대표 손상별 번호·유형·폭·길이·단위</td>
+</tr>
+<tr>
+<td>전체 3D 손상 JSON</td>
+<td>활성 투영 실행의 전체 데이터 세트</td>
+<td>모델 좌표계 XYZ(m); 제외·보류·미투영은 생략</td>
+</tr>
+</tbody>
+</table>
+<p>JSON은 파일을 내보낸 <strong>시점의 투영 결과</strong>다. AI 판정이나 정합을 바꿨다면 3D 투영을 다시 실행한 후 내보내야 한다. 스키마·필드·예시는 <a href="model_damage_json.html">3D 손상 JSON 설명</a>에 있다.</p>
+<p><strong>1차 버전에 없는 것:</strong> DJI EXIF/XMP pose 해석과 SfM/MVS 점군 자동 생성, AI 서버 API, 임의 OBJ의 면 자동 분할, 복잡한 자유형상 전개, 프로젝트 전체 원클릭 실행, 검토 없는 자동 확정. 형상·도면·카메라 입력이 맞지 않으면 결과가 생성되지 않거나 확인 필요로 남는다.</p>
+<hr />
+
+<details><summary>기술 부록 펼치기</summary>
+<h1 id="section">기술 부록</h1>
+<p>본문은 작업 이해를 위한 설명이다. 아래는 입력·판정·저장을 점검할 때 필요한 현재 구현 기준이다.</p>
+<h2 id="a">A. 저장 구조와 이력</h2>
+<table>
+<thead>
+<tr>
+<th>영역</th>
+<th>주요 DB 테이블</th>
+<th>핵심 의미</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>프로젝트</td>
+<td><code>project</code>, <code>facility</code>, <code>inspection</code>, <code>facility_input</code>, <code>inspection_input</code></td>
+<td>프로젝트 범위와 등록 모델/LAS 경로</td>
+</tr>
+<tr>
+<td>공통 실행</td>
+<td><code>schema_version</code>, <code>pipeline_setting</code>, <code>module_run</code>, <code>artifact</code>, <code>artifact_dependency</code></td>
+<td>스키마와 작업·산출물 현황. 전체 자동 실행 계약은 아직 미완성</td>
+</tr>
+<tr>
+<td>데이터 변환</td>
+<td><code>dataset</code>, <code>image</code>, <code>image_variant</code>, <code>camera_pose</code>, <code>point_cloud</code></td>
+<td>원본·보정 영상, INITIAL/MODEL_ALIGNED pose, LAS 참조</td>
+</tr>
+<tr>
+<td>정합</td>
+<td><code>registration_result</code></td>
+<td>후보/확정 변환과 현재 활성 결과</td>
+</tr>
+<tr>
+<td>손상 검토</td>
+<td><code>damage_result</code>, <code>damage_object</code></td>
+<td>영상별 활성 탐지 결과와 객체별 판정·확정 여부</td>
+</tr>
+<tr>
+<td>3D 투영</td>
+<td><code>map_projection_run</code>, <code>map_projection_item</code>, <code>map_projection_review</code>, <code>map_damage_group</code>, <code>map_damage_group_member</code></td>
+<td>투영 실행, 손상 경로, 제외·보류, 수동 묶음</td>
+</tr>
+</tbody>
+</table>
+<p>원본 영상은 <code>source/images/&lt;dataset-id&gt;/</code>에 복사하고, 보정 영상은 <code>derived/images/device_undistorted/&lt;dataset-id&gt;/&lt;profile-hash&gt;/</code>에 둔다. LAS는 외부 경로 참조다. 새 탐지 JSON은 같은 영상의 이전 결과를 비활성으로 만들고, 재투영은 이전 투영 실행을 비활성으로 둔 새 실행을 만든다. 원본 LAS·RAW 영상·INITIAL pose를 결과 파일로 덮어쓰지 않는다.</p>
+<h2 id="b">B. 처리 기준과 상태</h2>
+<ul>
+<li><strong>보정:</strong> 카메라별 fisheye K/D/P JSON을 사용한 C++ OpenCV <code>remap</code>. 프로필 SHA-256으로 보정 결과를 분리한다.</li>
+<li><strong>정합:</strong> 대응점은 3쌍 이상이며 비공선이어야 한다. ICP는 모델 수직축(Z) 기준 0°·180° 시작 후보를 각각 계산한다. 겹침률은 변환된 점군 샘플이 모델 표면에서 0.5 m 이내인 비율이다. 겹침률 50% 이상, 두 후보 차이 10%p 이상, RMSE 악화 0.025 m 이하일 때만 한 후보를 추천한다.</li>
+<li><strong>오프라인 탐지 입력:</strong> <code>aigraphy.damage.result.v1</code>과 <code>image_pixels</code> 좌표계의 JSON을 읽는다. 영상 이름의 <code>_undistorted</code>를 정규화해 데이터 세트 영상과 유일하게 연결하고 크기를 비교한다. 잘못된 형식·중복·불명확한 연결은 경고 후 건너뛴다.</li>
+<li><strong>투영 완료:</strong> 모델 광선 교차 표본의 90% 이상이 맞고, 맞은 점의 90% 이상이 한 면에 모이며, 대응 도면과 계산 가능한 선 길이/폴리곤 면적이 있어야 <code>PROJECTED</code>다. 누락·다른 면·도면 부재 등은 <code>NEEDS_REVIEW</code> 또는 <code>UNAVAILABLE</code>로 남긴다.</li>
+<li><strong>물량:</strong> 폭·길이는 손상 경계 픽셀을 모델 면에 투영한 뒤 평면 최소 외접 직사각형으로 추정한다. 균열 두께 p90(mm)는 탐지 JSON의 <strong>영상 추정값</strong>이며 3D 실측 개구폭이 아니다.</li>
+<li><strong>묶기:</strong> 중복 관측은 대표 한 건, 이어진 균열은 원래 분리된 경로를 유지한 대표 한 건으로 수동 묶는다. 자동 중복 확정이나 끊어진 선 사이의 임의 보간은 없다.</li>
+</ul>
+<h2 id="c.id">C. 모델 면 ID와 도면 연결</h2>
+<ol>
+<li>현재 OBJ 로더는 <strong>OBJ 파일명</strong>에서 부재 ID를 만들고, OBJ의 <strong><code>g</code> 그룹명</strong>을 모델 면 ID로 읽는다. <code>g</code> 없이 나타난 면은 읽지 않는다. 읽힌 모델 면이 하나도 없으면 로딩이 실패한다. 한 OBJ의 모든 면은 기본적으로 한 부재에 속한다.</li>
+<li>3D 투영에서는 광선이 맞은 삼각형의 면 ID를 얻는다. 일반 방향도는 그 ID로 해당 DXF를 고른 뒤 3D 점의 두 좌표축을 도면에 표시한다. 모델/DXF의 좌표와 방향이 맞아야 한다.</li>
+<li>DXF에 명시적 <code>FACE_ID</code>가 없더라도 모델 면 그룹명과 DXF 파일명 규칙이 유일하게 맞으면 연결을 추론한다. 규칙이 맞지 않으면 3D 교차점이 있어도 도면이 없어 <code>NEEDS_REVIEW</code>다. <strong>DXF의 <code>FACE_ID</code> 생략 가능</strong>과 <strong>모델의 면 그룹 생략 가능</strong>은 다른 이야기다.</li>
+<li>구간 측면 전개에서도 면 ID로 펼친 모델 면을 찾고, 원래 삼각형 안의 상대 위치를 전개 삼각형으로 옮긴다. 지원되는 수직 사각 면 또는 이름 규칙에 맞는 R 구간·EX/IN 면만 자동 배치한다. 별도의 <code>SPB_PY3_키트_전개도.dxf</code>는 사용하지 않는다.</li>
+<li>전체 3D 손상 JSON의 <code>face_id</code>는 이 <strong>내부 면 식별값의 추적 정보</strong>다. JSON의 XYZ 경로를 읽는 소비자가 반드시 도면 <code>FACE_ID</code>를 갖고 있어야 한다는 뜻은 아니다.</li>
+</ol>
+<h2 id="d">D. 내보내기 단위와 재실행</h2>
+<p>망도의 폭·길이는 m, 균열 두께는 mm로 구분한다. 전체 3D JSON의 <code>geometry.paths_xyz</code>는 모델 좌표계의 m 단위 <code>MultiPath3D</code>다. 출력 대상은 활성 투영의 <code>PROJECTED</code> 대표 손상 중 제외·보류가 아닌 건이며, 제외·보류·미투영 건수는 <code>omitted</code>에 기록한다. AI 검토를 나중에 바꿔도 기존 투영 실행은 자동 갱신되지 않는다. 정합을 다시 확정하거나 AI 판정을 바꾼 뒤에는 <strong>손상 3D 투영을 재실행</strong>하고 그 결과를 확인한 뒤 새 파일을 내보낸다.</p>
+
+</details>
+</main>
+</body>
+</html>
