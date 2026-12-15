@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -77,6 +78,7 @@ struct Camera {
     QVector3D origin;
     QQuaternion orientation;
     double fx = 0, fy = 0, cx = 0, cy = 0;
+    int imageTransformation = 0;
     QString reason;
 };
 
@@ -104,7 +106,7 @@ Camera camera(QSqlDatabase &db, const QString &projectDb, const QString &imageId
                                      float(orientation.value(QStringLiteral("y")).toDouble()),
                                      float(orientation.value(QStringLiteral("z")).toDouble())).normalized();
     QSqlQuery variant(db);
-    variant.prepare(QStringLiteral("SELECT calibration_sha256 FROM image_variant WHERE image_id=? "
+    variant.prepare(QStringLiteral("SELECT calibration_sha256,storage_path FROM image_variant WHERE image_id=? "
         "AND variant_type!='RAW' AND status='VALID' ORDER BY is_active DESC LIMIT 1"));
     variant.addBindValue(imageId);
     if (!variant.exec() || !variant.next() || variant.value(0).toString().isEmpty()) {
@@ -121,6 +123,9 @@ Camera camera(QSqlDatabase &db, const QString &projectDb, const QString &imageId
     }
     result.fx = matrix[0].toArray()[0].toDouble(); result.cx = matrix[0].toArray()[2].toDouble();
     result.fy = matrix[1].toArray()[1].toDouble(); result.cy = matrix[1].toArray()[2].toDouble();
+    QImageReader reader(QDir(QFileInfo(projectDb).absolutePath()).filePath(variant.value(1).toString()));
+    reader.setAutoTransform(false);
+    result.imageTransformation = int(reader.transformation());
     result.valid = std::isfinite(result.fx) && std::isfinite(result.fy) &&
         result.fx > 0 && result.fy > 0 && !result.orientation.isNull();
     if (!result.valid) result.reason = QStringLiteral("카메라 행렬 또는 자세가 유효하지 않음");
@@ -183,7 +188,7 @@ void projectedBox(const InspectionMapEngine &engine, const Camera &cameraData,
     for (const auto &pixel : pixels) {
         const auto ray = InspectionMapEngine::cameraRay(
             QVector3D(float(pixel.x()), float(pixel.y()), 0), cameraData.fx, cameraData.fy,
-            cameraData.cx, cameraData.cy, cameraData.orientation);
+            cameraData.cx, cameraData.cy, cameraData.orientation, cameraData.imageTransformation);
         const auto hit = engine.cast(cameraData.origin, ray);
         if (hit.found && hit.faceId == faceId) points.append(hit.point);
     }
@@ -274,7 +279,7 @@ ProjectedDamage project(const InspectionMapEngine &engine, const Camera &cameraD
         for (const auto &pixel : path.pixels) {
             const auto ray = InspectionMapEngine::cameraRay(
                 QVector3D(float(pixel.x()), float(pixel.y()), 0), cameraData.fx, cameraData.fy,
-                cameraData.cx, cameraData.cy, cameraData.orientation);
+                cameraData.cx, cameraData.cy, cameraData.orientation, cameraData.imageTransformation);
             const auto hit = engine.cast(cameraData.origin, ray);
             hits.append(hit);
             ++total;

@@ -31,6 +31,10 @@ int main(int argc, char *argv[]) {
     if (qAbs(location.x() - 3) > 0.001 || qAbs(location.y() + 22.649) > 0.001) return 6;
     const auto forward = InspectionMapEngine::cameraRay(QVector3D(100, 100, 0), 100, 100, 100, 100, {});
     if ((forward - QVector3D(1, 0, 0)).length() > 0.001f) return 7;
+    const auto raw = InspectionMapEngine::cameraRay(QVector3D(120, 80, 0), 100, 100, 100, 100, {});
+    const auto rotated = InspectionMapEngine::cameraRay(QVector3D(120, 80, 0), 100, 100, 100, 100, {}, 3);
+    if ((raw - QVector3D(1, -0.2f, 0.2f).normalized()).length() > 0.001f ||
+        (rotated - QVector3D(1, 0.2f, -0.2f).normalized()).length() > 0.001f) return 8;
     const auto *sheet = engine.unrollSheet(QStringLiteral("SP-PY3-LSH|EX"));
     const auto *inside = engine.unrollSheet(QStringLiteral("SP-PY3-LSH|IN"));
     if (!sheet || sheet->faces.size() != 152 || sheet->parts.size() != 7 ||

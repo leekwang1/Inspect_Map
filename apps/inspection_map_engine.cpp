@@ -583,7 +583,22 @@ QPointF InspectionMapEngine::drawingPoint(const MapDrawing &drawing, const QVect
 }
 
 QVector3D InspectionMapEngine::cameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
-                                         const QQuaternion &orientation) {
-    const QVector3D local(1, float((pixel.x() - cx) / fx), float(-(pixel.y() - cy) / fy));
+                                         const QQuaternion &orientation, int imageTransformation) {
+    const float right = float((pixel.x() - cx) / fx);
+    const float down = float((pixel.y() - cy) / fy);
+    float orientedRight = right, orientedDown = down;
+    // Snapshot poses use the displayed camera frame; P and detections use sensor pixels.
+    switch (imageTransformation) {
+    case 1: orientedRight = -right; break;
+    case 2: orientedDown = -down; break;
+    case 3: orientedRight = -right; orientedDown = -down; break;
+    case 4: orientedRight = -down; orientedDown = right; break;
+    case 5: orientedRight = down; orientedDown = right; break;
+    case 6: orientedRight = -down; orientedDown = -right; break;
+    case 7: orientedRight = down; orientedDown = -right; break;
+    default: break;
+    }
+    // Camera poses use forward-left-up axes: image right points toward local -Y.
+    const QVector3D local(1, -orientedRight, -orientedDown);
     return orientation.rotatedVector(local).normalized();
 }

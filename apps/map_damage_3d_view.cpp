@@ -1,8 +1,12 @@
 #include "map_damage_3d_view.h"
+#include "inspection_map_engine.h"
 #include "registration_engine.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,7 +19,9 @@
 #include <vtkCamera.h>
 #include <vtkCellArray.h>
 #include <vtkCellPicker.h>
+#include <vtkFloatArray.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkImageData.h>
 #include <vtkLookupTable.h>
 #include <vtkMatrix4x4.h>
 #include <vtkNew.h>
@@ -26,9 +32,15 @@
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
+#include <vtkStaticCellLocator.h>
+#include <vtkTexture.h>
+#include <vtkUnsignedCharArray.h>
 #include <vtkUnsignedShortArray.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
 
 namespace {
 vtkSmartPointer<vtkMatrix4x4> readMatrix(const QString &json) {
@@ -126,6 +138,114 @@ vtkSmartPointer<vtkActor> frustumActor(const PreviewCamera &camera) {
     result->GetProperty()->LightingOff();
     return result;
 }
+
+bool readProjection(const QString &path, double *fx, double *fy, double *cx, double *cy) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const auto rows = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("P")).toArray();
+    if (rows.size() < 2 || rows[0].toArray().size() < 3 || rows[1].toArray().size() < 3) return false;
+    *fx = rows[0].toArray()[0].toDouble();
+    *fy = rows[1].toArray()[1].toDouble();
+    *cx = rows[0].toArray()[2].toDouble();
+    *cy = rows[1].toArray()[2].toDouble();
+    return std::isfinite(*fx) && std::isfinite(*fy) && *fx > 0 && *fy > 0 &&
+        std::isfinite(*cx) && std::isfinite(*cy);
+}
+
+vtkSmartPointer<vtkActor> projectedImageActor(vtkStaticCellLocator *locator,
+    const PreviewCamera &camera, const QString &path, double fx, double fy, double cx, double cy,
+    double opacity) {
+    QImageReader reader(path);
+    reader.setAutoTransform(false); // Keep sensor pixels for P; cameraRay applies EXIF to the pose frame.
+    const int imageTransformation = int(reader.transformation());
+    QImage source = reader.read();
+    if (source.isNull()) return nullptr;
+    const int width = source.width(), height = source.height();
+    if (width < 2 || height < 2) return nullptr;
+    const QImage pixels = source.scaled(QSize(2048, 2048), Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+    vtkNew<vtkImageData> image;
+    image->SetDimensions(pixels.width(), pixels.height(), 1);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR, 3);
+    for (int y = 0; y < pixels.height(); ++y)
+        std::memcpy(image->GetScalarPointer(0, pixels.height()-1-y, 0), pixels.constScanLine(y),
+                    size_t(pixels.width()) * 3);
+
+    struct Hit { QVector3D point; double distance = 0; bool valid = false; };
+    const QVector3D origin = camera.position;
+    const double start[3]{origin.x(), origin.y(), origin.z()};
+    auto cast = [&](double x, double y) {
+        Hit result;
+        const QVector3D ray = InspectionMapEngine::cameraRay(
+            QVector3D(float(x), float(y), 0), fx, fy, cx, cy,
+            camera.orientation, imageTransformation);
+        const double end[3]{start[0] + 1000.0 * ray.x(), start[1] + 1000.0 * ray.y(),
+                            start[2] + 1000.0 * ray.z()};
+        double t = 0, point[3], pcoords[3];
+        int subId = 0;
+        vtkIdType cellId = -1;
+        if (!locator->IntersectWithLine(start, end, 1e-6, t, point, pcoords, subId, cellId))
+            return result;
+        result.point = QVector3D(float(point[0]), float(point[1]), float(point[2]));
+        result.distance = double((result.point - origin).length());
+        result.valid = true;
+        return result;
+    };
+
+    constexpr int step = 24;
+    const int columns = (width-1 + step-1) / step + 1;
+    const int rows = (height-1 + step-1) / step + 1;
+    QVector<Hit> hits(columns * rows);
+    vtkNew<vtkPoints> points;
+    vtkNew<vtkFloatArray> coordinates;
+    coordinates->SetNumberOfComponents(2);
+    for (int row = 0; row < rows; ++row) for (int col = 0; col < columns; ++col) {
+        const int x = std::min(col * step, width-1);
+        const int y = std::min(row * step, height-1);
+        Hit &hit = hits[row * columns + col];
+        hit = cast(x, y);
+        QVector3D raised = hit.point;
+        if (hit.valid) raised += (origin-raised).normalized() * 0.004f;
+        points->InsertNextPoint(raised.x(), raised.y(), raised.z());
+        coordinates->InsertNextTuple2(double(x) / (width-1), 1.0 - double(y) / (height-1));
+    }
+    vtkNew<vtkCellArray> triangles;
+    for (int row = 0; row + 1 < rows; ++row) for (int col = 0; col + 1 < columns; ++col) {
+        const int a = row * columns + col, b = a + 1;
+        const int d = a + columns, c = d + 1;
+        if (!hits[a].valid || !hits[b].valid || !hits[c].valid || !hits[d].valid) continue;
+        const double meanDistance = (hits[a].distance + hits[b].distance + hits[c].distance + hits[d].distance) / 4;
+        const double tolerance = std::max(0.05, meanDistance * 0.03);
+        const auto [minimum, maximum] = std::minmax({hits[a].distance, hits[b].distance,
+                                                     hits[c].distance, hits[d].distance});
+        if (maximum-minimum > tolerance) continue;
+        const double midX = (std::min(col*step, width-1) + std::min((col+1)*step, width-1)) / 2.0;
+        const double midY = (std::min(row*step, height-1) + std::min((row+1)*step, height-1)) / 2.0;
+        const Hit center = cast(midX, midY);
+        if (!center.valid || (center.point - (hits[a].point + hits[b].point +
+                                           hits[c].point + hits[d].point) * 0.25f).length() > tolerance)
+            continue;
+        for (const auto &indices : {std::array<vtkIdType, 3>{a, b, c},
+                                    std::array<vtkIdType, 3>{a, c, d}}) {
+            triangles->InsertNextCell(3);
+            for (const auto index : indices) triangles->InsertCellPoint(index);
+        }
+    }
+    if (!triangles->GetNumberOfCells()) return nullptr;
+    vtkNew<vtkPolyData> surface;
+    surface->SetPoints(points);
+    surface->SetPolys(triangles);
+    surface->GetPointData()->SetTCoords(coordinates);
+    vtkNew<vtkTexture> texture;
+    texture->SetInputData(image);
+    texture->InterpolateOn();
+    texture->RepeatOff();
+    const double white[]{1, 1, 1};
+    auto result = actor(surface, white, opacity);
+    result->SetTexture(texture);
+    result->GetProperty()->LightingOff();
+    return result;
+}
 }
 
 MapDamage3DView::MapDamage3DView(QWidget *parent) : QVTKOpenGLNativeWidget(parent) {
@@ -145,13 +265,23 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
         if (!RegistrationEngine::loadModel(modelRoot, 0.001, &parts, combined, error)) return false;
         model_ = vtkSmartPointer<vtkPolyData>::New();
         model_->DeepCopy(combined);
+        modelLocator_ = vtkSmartPointer<vtkStaticCellLocator>::New();
+        modelLocator_->SetDataSet(model_);
+        modelLocator_->BuildLocator();
         modelParts_.clear();
-        for (const auto &part : parts) modelParts_.insert(part.id, part.geometry);
+        visibleModelParts_.clear();
+        for (const auto &part : parts) {
+            modelParts_.insert(part.id, part.geometry);
+            visibleModelParts_.insert(part.id);
+        }
         modelRoot_ = modelRoot;
         fitted_ = false;
     }
     batch_ = batch;
     cameras_.clear();
+    imageOverlay_ = nullptr;
+    projectedImageId_.clear();
+    imageProjectionStatus_.clear();
     matrix_ = nullptr;
     QString nextCloudPath;
     QString registrationId;
@@ -190,7 +320,23 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
                     const auto poseObject = QJsonDocument::fromJson(poseJson.toUtf8()).object();
                     if (poseObject.value(QStringLiteral("registration_id")).toString() != registrationId) continue;
                     const auto pose = parsePreviewCamera(poseJson);
-                    if (pose.valid) cameras_.append({poses.value(0).toString(), poses.value(1).toString(), pose});
+                    if (!pose.valid) continue;
+                    Camera camera{poses.value(0).toString(), poses.value(1).toString(), pose};
+                    QSqlQuery variant(db);
+                    variant.prepare(QStringLiteral("SELECT storage_path,calibration_sha256 FROM image_variant "
+                        "WHERE image_id=? AND variant_type='DEVICE_UNDISTORTED' "
+                        "AND status='VALID' AND is_active=1 ORDER BY rowid DESC LIMIT 1"));
+                    variant.addBindValue(camera.id);
+                    if (variant.exec() && variant.next()) {
+                        camera.imagePath = QDir(QFileInfo(projectDb).absolutePath())
+                            .filePath(variant.value(0).toString());
+                        const QString profile = QDir(QFileInfo(projectDb).absolutePath())
+                            .filePath(QStringLiteral("source/calibration/") +
+                                      variant.value(1).toString() + QStringLiteral(".json"));
+                        if (!readProjection(profile, &camera.fx, &camera.fy, &camera.cx, &camera.cy))
+                            camera.imagePath.clear();
+                    }
+                    cameras_.append(camera);
                 }
             }
             db.close();
@@ -202,7 +348,10 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
     if (cloudPath_ != nextCloudPath || registrationId_ != registrationId) cloudActor_ = nullptr;
     cloudPath_ = nextCloudPath;
     registrationId_ = registrationId;
-    selectedCameraId_ = cameras_.isEmpty() ? QString() : cameras_.first().id;
+    if (std::none_of(cameras_.cbegin(), cameras_.cend(), [&](const auto &camera) {
+            return camera.id == selectedCameraId_; }))
+        selectedCameraId_ = cameras_.isEmpty() ? QString() : cameras_.first().id;
+    if (showImage_) prepareImageOverlay();
     if (showCloud_) loadCloud();
     renderScene(!fitted_);
     return true;
@@ -221,6 +370,16 @@ QStringList MapDamage3DView::cameraIds() const {
 }
 
 void MapDamage3DView::setParts(const QStringList &parts) { visibleParts_ = parts; renderScene(); }
+QStringList MapDamage3DView::modelPartIds() const {
+    QStringList ids = modelParts_.keys();
+    ids.sort();
+    return ids;
+}
+void MapDamage3DView::setVisibleModelParts(const QSet<QString> &parts) {
+    if (visibleModelParts_ == parts) return;
+    visibleModelParts_ = parts;
+    renderScene();
+}
 void MapDamage3DView::setSelectedDamages(const QSet<QString> &ids) {
     selectedDamages_ = ids;
     for (auto it = damageActors_.begin(); it != damageActors_.end(); ++it) {
@@ -232,8 +391,51 @@ void MapDamage3DView::setSelectedDamages(const QSet<QString> &ids) {
 void MapDamage3DView::setShowCloud(bool show) { showCloud_ = show; if (show) loadCloud(); renderScene(); }
 void MapDamage3DView::setShowCameras(bool show) { showCameras_ = show; renderScene(); }
 void MapDamage3DView::setShowFrustum(bool show) { showFrustum_ = show; renderScene(); }
+void MapDamage3DView::setShowImage(bool show) {
+    showImage_ = show;
+    if (show) prepareImageOverlay();
+    renderScene();
+}
+void MapDamage3DView::setImageOpacity(int percent) {
+    imageOpacity_ = std::clamp(percent, 0, 100);
+    if (imageOverlay_) imageOverlay_->GetProperty()->SetOpacity(imageOpacity_ / 100.0);
+    renderWindow()->Render();
+}
+void MapDamage3DView::setModelOpacity(int percent) {
+    const int next = std::clamp(percent, 0, 100);
+    if (modelOpacity_ == next) return;
+    modelOpacity_ = next;
+    renderScene();
+}
 void MapDamage3DView::setWireframe(bool wireframe) { wireframe_ = wireframe; renderScene(); }
-void MapDamage3DView::setSelectedCamera(const QString &imageId) { selectedCameraId_ = imageId; renderScene(); }
+void MapDamage3DView::setSelectedCamera(const QString &imageId) {
+    if (selectedCameraId_ == imageId) return;
+    selectedCameraId_ = imageId;
+    if (showImage_) prepareImageOverlay();
+    renderScene();
+}
+
+void MapDamage3DView::prepareImageOverlay() {
+    if (projectedImageId_ == selectedCameraId_ && imageOverlay_) return;
+    imageOverlay_ = nullptr;
+    projectedImageId_ = selectedCameraId_;
+    const auto found = std::find_if(cameras_.cbegin(), cameras_.cend(), [&](const Camera &camera) {
+        return camera.id == selectedCameraId_;
+    });
+    if (found == cameras_.cend() || found->imagePath.isEmpty() || !QFileInfo::exists(found->imagePath)) {
+        imageProjectionStatus_ = QStringLiteral("선택 영상의 보정 영상 또는 카메라 행렬(P)이 없습니다.");
+        return;
+    }
+    if (!modelLocator_) {
+        imageProjectionStatus_ = QStringLiteral("투영할 모델이 없습니다.");
+        return;
+    }
+    imageOverlay_ = projectedImageActor(modelLocator_, found->pose, found->imagePath,
+        found->fx, found->fy, found->cx, found->cy, imageOpacity_ / 100.0);
+    imageProjectionStatus_ = imageOverlay_ ?
+        QStringLiteral("선택한 보정 영상을 모델의 가시 표면에 표시했습니다.") :
+        QStringLiteral("영상 시야와 교차하는 모델 표면이 없습니다.");
+}
 void MapDamage3DView::fit() {
     if (!model_ || !model_->GetNumberOfPoints()) return;
     double bounds[6];
@@ -316,21 +518,20 @@ void MapDamage3DView::renderScene(bool refit) {
     actorIds_.clear();
     if (!model_) { renderWindow()->Render(); return; }
     const double base[]{0.63, 0.70, 0.74};
-    auto context = actor(model_, base, wireframe_ ? 0.35 : 0.18);
-    if (wireframe_) context->GetProperty()->SetRepresentationToWireframe();
-    renderer_->AddActor(context);
     const double selected[]{0.20, 0.78, 0.69};
-    for (const auto &part : visibleParts_) {
-        auto found = modelParts_.constFind(part);
-        if (found == modelParts_.cend()) continue;
-        auto highlight = actor(found.value(), selected, wireframe_ ? 0.9 : 0.2);
-        if (wireframe_) highlight->GetProperty()->SetRepresentationToWireframe();
-        renderer_->AddActor(highlight);
+    for (auto it = modelParts_.cbegin(); it != modelParts_.cend(); ++it) {
+        if (!visibleModelParts_.contains(it.key())) continue;
+        const bool highlighted = visibleParts_.contains(it.key());
+        auto partActor = actor(it.value(), highlighted ? selected : base, modelOpacity_ / 100.0);
+        if (wireframe_) partActor->GetProperty()->SetRepresentationToWireframe();
+        renderer_->AddActor(partActor);
     }
+    if (showImage_ && imageOverlay_) renderer_->AddActor(imageOverlay_);
     if (showCloud_ && cloudActor_) renderer_->AddActor(cloudActor_);
     if (!stale_) for (const auto &damage : batch_.items) {
         if (damage.status != QStringLiteral("PROJECTED") ||
             damage.reviewState == QStringLiteral("DEFERRED") ||
+            (!damage.partId.isEmpty() && !visibleModelParts_.contains(damage.partId)) ||
             (!visibleParts_.isEmpty() && !visibleParts_.contains(damage.partId))) continue;
         auto overlay = damageActor(damage);
         if (!overlay) continue;

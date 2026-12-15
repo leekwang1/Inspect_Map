@@ -33,6 +33,7 @@
 #include <QTransform>
 #include <QSaveFile>
 #include <QScrollArea>
+#include <QSlider>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSplitter>
@@ -697,32 +698,95 @@ public:
         show3DCloud_ = new QCheckBox(QStringLiteral("점군"));
         show3DCameras_ = new QCheckBox(QStringLiteral("촬영 위치"));
         show3DFrustum_ = new QCheckBox(QStringLiteral("프러스텀 · 근사"));
+        show3DImage_ = new QCheckBox(QStringLiteral("영상 투영"));
         wire3D_ = new QCheckBox(QStringLiteral("모델 와이어"));
         camera3D_ = new QComboBox;
         camera3D_->setMinimumWidth(150);
+        imageOpacity3D_ = new QSlider(Qt::Horizontal);
+        imageOpacity3D_->setRange(20, 100);
+        imageOpacity3D_->setValue(75);
+        imageOpacity3D_->setFixedWidth(120);
+        imageOpacity3D_->setEnabled(false);
+        imageOpacity3D_->setToolTip(QStringLiteral("모델에 투영한 영상의 불투명도"));
+        modelOpacity3D_ = new QSlider(Qt::Horizontal);
+        modelOpacity3D_->setRange(0, 100);
+        modelOpacity3D_->setValue(20);
+        modelOpacity3D_->setFixedWidth(120);
+        modelOpacity3D_->setToolTip(QStringLiteral("표시된 모델 부재의 불투명도"));
         auto *fit3D = new QPushButton(QStringLiteral("맞춤"));
-        for (auto *box : {show3DCloud_, show3DCameras_, show3DFrustum_})
+        for (auto *box : {show3DCloud_, show3DCameras_, show3DFrustum_, show3DImage_})
             threeBar->addWidget(box);
         threeBar->addStretch();
         threeLayout->addLayout(threeBar);
         auto *threeOptions = new QHBoxLayout;
         threeOptions->addWidget(wire3D_);
         threeOptions->addWidget(camera3D_, 1);
+        threeOptions->addWidget(new QLabel(QStringLiteral("영상 불투명도")));
+        threeOptions->addWidget(imageOpacity3D_);
+        threeOptions->addWidget(new QLabel(QStringLiteral("모델 불투명도")));
+        threeOptions->addWidget(modelOpacity3D_);
         threeOptions->addWidget(fit3D);
         threeLayout->addLayout(threeOptions);
         threeStatus_ = new QLabel(QStringLiteral("확정 정합과 3D 투영 결과를 불러옵니다."));
         threeStatus_->setWordWrap(true);
         threeLayout->addWidget(threeStatus_);
         threeView_ = new MapDamage3DView;
-        threeLayout->addWidget(threeView_, 1);
+        auto *threeContent = new QHBoxLayout;
+        auto *modelPanel = new QVBoxLayout;
+        modelPanel->addWidget(new QLabel(QStringLiteral("모델 부재")));
+        auto *modelCommands = new QHBoxLayout;
+        auto *showAllModelParts = new QPushButton(QStringLiteral("전체"));
+        auto *hideAllModelParts = new QPushButton(QStringLiteral("해제"));
+        modelCommands->addWidget(showAllModelParts);
+        modelCommands->addWidget(hideAllModelParts);
+        modelPanel->addLayout(modelCommands);
+        modelParts3D_ = new QListWidget;
+        modelParts3D_->setSelectionMode(QAbstractItemView::NoSelection);
+        modelParts3D_->setFixedWidth(210);
+        modelPanel->addWidget(modelParts3D_, 1);
+        threeContent->addLayout(modelPanel);
+        threeContent->addWidget(threeView_, 1);
+        threeLayout->addLayout(threeContent, 1);
         views_->addTab(threePage_, QStringLiteral("3D 손상 검토"));
         connect(views_, &QTabWidget::currentChanged, this, [this] { refresh3D(true); });
         connect(show3DCloud_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCloud);
         connect(show3DCameras_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCameras);
         connect(show3DFrustum_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowFrustum);
+        connect(show3DImage_, &QCheckBox::toggled, this, [this](bool show) {
+            imageOpacity3D_->setEnabled(show);
+            threeView_->setShowImage(show);
+            if (show) statusBar()->showMessage(threeView_->imageProjectionStatus(), 6000);
+        });
+        connect(imageOpacity3D_, &QSlider::valueChanged, threeView_, &MapDamage3DView::setImageOpacity);
+        connect(modelOpacity3D_, &QSlider::valueChanged, threeView_, &MapDamage3DView::setModelOpacity);
         connect(wire3D_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setWireframe);
+        connect(modelParts3D_, &QListWidget::itemChanged, this, [this] {
+            QSet<QString> visible;
+            for (int row = 0; row < modelParts3D_->count(); ++row) {
+                const auto *item = modelParts3D_->item(row);
+                if (item->checkState() == Qt::Checked) visible.insert(item->text());
+            }
+            threeView_->setVisibleModelParts(visible);
+        });
+        auto setAllModelParts = [this](Qt::CheckState state) {
+            const QSignalBlocker blocker(modelParts3D_);
+            QSet<QString> visible;
+            for (int row = 0; row < modelParts3D_->count(); ++row)
+                modelParts3D_->item(row)->setCheckState(state);
+            if (state == Qt::Checked)
+                for (int row = 0; row < modelParts3D_->count(); ++row)
+                    visible.insert(modelParts3D_->item(row)->text());
+            threeView_->setVisibleModelParts(visible);
+        };
+        connect(showAllModelParts, &QPushButton::clicked, this, [setAllModelParts] {
+            setAllModelParts(Qt::Checked);
+        });
+        connect(hideAllModelParts, &QPushButton::clicked, this, [setAllModelParts] {
+            setAllModelParts(Qt::Unchecked);
+        });
         connect(camera3D_, &QComboBox::currentIndexChanged, this, [this] {
             threeView_->setSelectedCamera(camera3D_->currentData().toString());
+            if (show3DImage_->isChecked()) statusBar()->showMessage(threeView_->imageProjectionStatus(), 6000);
         });
         connect(fit3D, &QPushButton::clicked, threeView_, &MapDamage3DView::fit);
         threeView_->damagePicked = [this](const QString &id) {
@@ -983,19 +1047,47 @@ private:
             const bool ok = threeView_->load(projectDb_, inspectionId_, datasetId, modelRoot_, batch_, &error);
             QApplication::restoreOverrideCursor();
             if (!ok) { threeStatus_->setText(QStringLiteral("3D 모델 읽기 실패: ") + error); return; }
+            const QStringList modelIds = threeView_->modelPartIds();
+            QStringList listedIds;
+            QSet<QString> checkedIds;
+            for (int row = 0; row < modelParts3D_->count(); ++row) {
+                const auto *item = modelParts3D_->item(row);
+                listedIds.append(item->text());
+                if (item->checkState() == Qt::Checked) checkedIds.insert(item->text());
+            }
+            if (first3DView || listedIds != modelIds) {
+                const QSignalBlocker blocker(modelParts3D_);
+                modelParts3D_->clear();
+                for (const auto &id : modelIds) {
+                    auto *item = new QListWidgetItem(id, modelParts3D_);
+                    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                    item->setCheckState(first3DView || listedIds.isEmpty() || checkedIds.contains(id) ?
+                        Qt::Checked : Qt::Unchecked);
+                }
+            }
+            QSet<QString> visibleModelParts;
+            for (int row = 0; row < modelParts3D_->count(); ++row)
+                if (modelParts3D_->item(row)->checkState() == Qt::Checked)
+                    visibleModelParts.insert(modelParts3D_->item(row)->text());
+            threeView_->setVisibleModelParts(visibleModelParts);
             loaded3DRun_ = batch_.runId;
             loaded3DDataset_ = datasetId;
             loaded3DProject_ = projectDb_;
             const auto names = threeView_->cameraNames();
             const auto ids = threeView_->cameraIds();
+            const QString previousCamera = first3DView ? QString() : camera3D_->currentData().toString();
             {
                 const QSignalBlocker blocker(camera3D_);
                 camera3D_->clear();
                 for (int i = 0; i < names.size(); ++i) camera3D_->addItem(names[i], ids[i]);
+                const int previousIndex = camera3D_->findData(previousCamera);
+                if (previousIndex >= 0) camera3D_->setCurrentIndex(previousIndex);
             }
+            threeView_->setSelectedCamera(camera3D_->currentData().toString());
             camera3D_->setEnabled(!names.isEmpty());
             show3DCameras_->setEnabled(!names.isEmpty());
             show3DFrustum_->setEnabled(!names.isEmpty());
+            show3DImage_->setEnabled(!names.isEmpty());
             if (show3DCloud_->isChecked()) threeView_->setShowCloud(true);
             if (show3DCameras_->isChecked()) threeView_->setShowCameras(true);
             if (show3DFrustum_->isChecked()) threeView_->setShowFrustum(true);
@@ -1617,9 +1709,11 @@ private:
     QTabWidget *views_ = nullptr;
     QWidget *threePage_ = nullptr;
     MapDamage3DView *threeView_ = nullptr;
+    QListWidget *modelParts3D_ = nullptr;
     QLabel *threeStatus_ = nullptr;
     QCheckBox *show3DCloud_ = nullptr, *show3DCameras_ = nullptr;
-    QCheckBox *show3DFrustum_ = nullptr, *wire3D_ = nullptr;
+    QCheckBox *show3DFrustum_ = nullptr, *show3DImage_ = nullptr, *wire3D_ = nullptr;
+    QSlider *imageOpacity3D_ = nullptr, *modelOpacity3D_ = nullptr;
     QComboBox *camera3D_ = nullptr;
     QGraphicsScene *scene_ = nullptr;
     DrawingView *view_ = nullptr;

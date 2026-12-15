@@ -68,7 +68,7 @@ public:
     const UnrollSheet *unrollSheet(const QString &id) const;
     static QPointF drawingPoint(const MapDrawing &drawing, const QVector3D &point);
     static QVector3D cameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
-                               const QQuaternion &orientation);
+                               const QQuaternion &orientation, int imageTransformation = 0);
     int triangleCount() const { return triangles_.size(); }
 
 private:
