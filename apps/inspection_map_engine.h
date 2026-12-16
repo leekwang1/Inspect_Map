@@ -24,6 +24,7 @@ struct MapDrawing {
     QVector<QVector<QVector3D>> lines;
     int horizontalAxis = 0;
     int verticalAxis = 2;
+    int horizontalSign = 1;
 };
 
 struct MapHit {
@@ -59,6 +60,8 @@ struct UnrollSheet {
 class InspectionMapEngine {
 public:
     bool load(const QString &root, QString *error);
+    void orientToCameras(const QHash<QString, QVector3D> &drawingCameras,
+                         const QHash<QString, QVector3D> &faceCameras);
     MapHit cast(const QVector3D &origin, const QVector3D &direction) const;
     QStringList parts() const;
     const QList<MapDrawing> &drawings() const { return drawings_; }
@@ -76,4 +79,5 @@ private:
     QList<MapDrawing> drawings_;
     QHash<QString, int> faceDrawing_;
     QList<UnrollSheet> unrollSheets_;
+    QList<UnrollSheet> baseUnrollSheets_;
 };

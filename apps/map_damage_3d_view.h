@@ -10,6 +10,7 @@
 #include <vtkSmartPointer.h>
 
 #include <functional>
+#include <memory>
 
 class vtkActor;
 class vtkGenericOpenGLRenderWindow;
@@ -32,6 +33,8 @@ public:
     void setShowCameras(bool show);
     void setShowFrustum(bool show);
     void setShowImage(bool show);
+    void setAllImages(bool all);
+    void setSurfaceImageSelection(bool select);
     void setImageOpacity(int percent);
     void setModelOpacity(int percent);
     void setWireframe(bool wireframe);
@@ -42,7 +45,9 @@ public:
     QStringList cameraNames() const;
     QStringList cameraIds() const;
     QString imageProjectionStatus() const { return imageProjectionStatus_; }
+    bool allImagesReady() const { return allImagesReady_; }
     std::function<void(const QString &)> damagePicked;
+    std::function<void(const QString &)> imageProjectionChanged;
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -59,6 +64,10 @@ private:
     void renderScene(bool refit = false);
     void loadCloud();
     void prepareImageOverlay();
+    void prepareAllImageOverlays();
+    void buildNextOriginalImage(quint64 generation);
+    void buildNextMosaicChunk(quint64 generation);
+    struct MosaicJob;
 
     vtkSmartPointer<vtkGenericOpenGLRenderWindow> window_;
     vtkSmartPointer<vtkRenderer> renderer_;
@@ -66,6 +75,7 @@ private:
     vtkSmartPointer<vtkStaticCellLocator> modelLocator_;
     vtkSmartPointer<vtkActor> cloudActor_;
     vtkSmartPointer<vtkActor> imageOverlay_;
+    QVector<vtkSmartPointer<vtkActor>> imageOverlays_;
     vtkSmartPointer<vtkMatrix4x4> matrix_;
     QHash<QString, vtkSmartPointer<vtkPolyData>> modelParts_;
     QHash<QString, vtkSmartPointer<vtkActor>> damageActors_;
@@ -79,7 +89,13 @@ private:
     QSet<QString> selectedDamages_;
     QPoint pressPosition_;
     bool stale_ = false, showCloud_ = false, showCameras_ = false;
-    bool showFrustum_ = false, showImage_ = false, wireframe_ = false, fitted_ = false;
+    bool showFrustum_ = false, showImage_ = false, allImages_ = false;
+    bool surfaceImageSelection_ = false;
+    bool allImagesReady_ = false;
+    bool wireframe_ = false, fitted_ = false;
+    std::shared_ptr<MosaicJob> mosaicJob_;
+    quint64 imageGeneration_ = 0;
+    int nextImageCamera_ = 0;
     int imageOpacity_ = 75;
     int modelOpacity_ = 20;
 };

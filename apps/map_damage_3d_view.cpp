@@ -14,10 +14,12 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QTimer>
 #include <QUuid>
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkCellArray.h>
+#include <vtkCell.h>
 #include <vtkCellPicker.h>
 #include <vtkFloatArray.h>
 #include <vtkGenericOpenGLRenderWindow.h>
@@ -34,6 +36,7 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkStaticCellLocator.h>
 #include <vtkTexture.h>
+#include <vtkTriangleFilter.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkUnsignedShortArray.h>
 
@@ -154,7 +157,7 @@ bool readProjection(const QString &path, double *fx, double *fy, double *cx, dou
 
 vtkSmartPointer<vtkActor> projectedImageActor(vtkStaticCellLocator *locator,
     const PreviewCamera &camera, const QString &path, double fx, double fy, double cx, double cy,
-    double opacity) {
+    double opacity, int step = 24, int textureSize = 2048) {
     QImageReader reader(path);
     reader.setAutoTransform(false); // Keep sensor pixels for P; cameraRay applies EXIF to the pose frame.
     const int imageTransformation = int(reader.transformation());
@@ -162,7 +165,7 @@ vtkSmartPointer<vtkActor> projectedImageActor(vtkStaticCellLocator *locator,
     if (source.isNull()) return nullptr;
     const int width = source.width(), height = source.height();
     if (width < 2 || height < 2) return nullptr;
-    const QImage pixels = source.scaled(QSize(2048, 2048), Qt::KeepAspectRatio,
+    const QImage pixels = source.scaled(QSize(textureSize, textureSize), Qt::KeepAspectRatio,
                                        Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
     vtkNew<vtkImageData> image;
     image->SetDimensions(pixels.width(), pixels.height(), 1);
@@ -192,7 +195,6 @@ vtkSmartPointer<vtkActor> projectedImageActor(vtkStaticCellLocator *locator,
         return result;
     };
 
-    constexpr int step = 24;
     const int columns = (width-1 + step-1) / step + 1;
     const int rows = (height-1 + step-1) / step + 1;
     QVector<Hit> hits(columns * rows);
@@ -248,6 +250,45 @@ vtkSmartPointer<vtkActor> projectedImageActor(vtkStaticCellLocator *locator,
 }
 }
 
+struct MapDamage3DView::MosaicJob {
+    struct Photo {
+        Camera camera;
+        QImage image;
+        int width = 0, height = 0, transformation = 0;
+        vtkSmartPointer<vtkPoints> points = vtkSmartPointer<vtkPoints>::New();
+        vtkSmartPointer<vtkFloatArray> coordinates = vtkSmartPointer<vtkFloatArray>::New();
+        vtkSmartPointer<vtkCellArray> triangles = vtkSmartPointer<vtkCellArray>::New();
+
+        bool project(const QVector3D &world, QPointF *pixel) const {
+            const QVector3D local = camera.pose.orientation.conjugated().rotatedVector(
+                world-camera.pose.position);
+            if (local.x() <= 0.01f) return false;
+            const double orientedRight = -double(local.y())/local.x();
+            const double orientedDown = -double(local.z())/local.x();
+            double right = orientedRight, down = orientedDown;
+            switch (transformation) {
+            case 1: right = -orientedRight; break;
+            case 2: down = -orientedDown; break;
+            case 3: right = -orientedRight; down = -orientedDown; break;
+            case 4: right = orientedDown; down = -orientedRight; break;
+            case 5: right = orientedDown; down = orientedRight; break;
+            case 6: right = -orientedDown; down = -orientedRight; break;
+            case 7: right = -orientedDown; down = orientedRight; break;
+            default: break;
+            }
+            const double x = camera.cx + camera.fx*right;
+            const double y = camera.cy + camera.fy*down;
+            if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 ||
+                x >= width || y >= height) return false;
+            if (pixel) *pixel = QPointF(x, y);
+            return true;
+        }
+    };
+    QVector<Photo> photos;
+    vtkSmartPointer<vtkPolyData> surface;
+    vtkIdType nextCell = 0;
+};
+
 MapDamage3DView::MapDamage3DView(QWidget *parent) : QVTKOpenGLNativeWidget(parent) {
     window_ = vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();
     renderer_ = vtkSmartPointer<vtkRenderer>::New();
@@ -278,6 +319,11 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
         fitted_ = false;
     }
     batch_ = batch;
+    ++imageGeneration_;
+    imageOverlays_.clear();
+    mosaicJob_.reset();
+    nextImageCamera_ = 0;
+    allImagesReady_ = false;
     cameras_.clear();
     imageOverlay_ = nullptr;
     projectedImageId_.clear();
@@ -351,7 +397,10 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
     if (std::none_of(cameras_.cbegin(), cameras_.cend(), [&](const auto &camera) {
             return camera.id == selectedCameraId_; }))
         selectedCameraId_ = cameras_.isEmpty() ? QString() : cameras_.first().id;
-    if (showImage_) prepareImageOverlay();
+    if (showImage_) {
+        if (allImages_) prepareAllImageOverlays();
+        else prepareImageOverlay();
+    }
     if (showCloud_) loadCloud();
     renderScene(!fitted_);
     return true;
@@ -393,12 +442,42 @@ void MapDamage3DView::setShowCameras(bool show) { showCameras_ = show; renderSce
 void MapDamage3DView::setShowFrustum(bool show) { showFrustum_ = show; renderScene(); }
 void MapDamage3DView::setShowImage(bool show) {
     showImage_ = show;
-    if (show) prepareImageOverlay();
+    if (show) {
+        if (allImages_) prepareAllImageOverlays();
+        else prepareImageOverlay();
+    } else {
+        ++imageGeneration_;
+        if (!allImagesReady_) { imageOverlays_.clear(); mosaicJob_.reset(); }
+    }
+    renderScene();
+}
+void MapDamage3DView::setAllImages(bool all) {
+    if (allImages_ == all) return;
+    allImages_ = all;
+    ++imageGeneration_;
+    if (!all && !allImagesReady_) mosaicJob_.reset();
+    if (showImage_) {
+        if (all) prepareAllImageOverlays();
+        else prepareImageOverlay();
+    }
+    renderScene();
+}
+void MapDamage3DView::setSurfaceImageSelection(bool select) {
+    if (surfaceImageSelection_ == select) return;
+    surfaceImageSelection_ = select;
+    ++imageGeneration_;
+    imageOverlays_.clear();
+    mosaicJob_.reset();
+    allImagesReady_ = false;
+    nextImageCamera_ = 0;
+    if (showImage_ && allImages_) prepareAllImageOverlays();
     renderScene();
 }
 void MapDamage3DView::setImageOpacity(int percent) {
     imageOpacity_ = std::clamp(percent, 0, 100);
     if (imageOverlay_) imageOverlay_->GetProperty()->SetOpacity(imageOpacity_ / 100.0);
+    for (const auto &overlay : imageOverlays_)
+        overlay->GetProperty()->SetOpacity(imageOpacity_ / 100.0);
     renderWindow()->Render();
 }
 void MapDamage3DView::setModelOpacity(int percent) {
@@ -411,7 +490,7 @@ void MapDamage3DView::setWireframe(bool wireframe) { wireframe_ = wireframe; ren
 void MapDamage3DView::setSelectedCamera(const QString &imageId) {
     if (selectedCameraId_ == imageId) return;
     selectedCameraId_ = imageId;
-    if (showImage_) prepareImageOverlay();
+    if (showImage_ && !allImages_) prepareImageOverlay();
     renderScene();
 }
 
@@ -435,6 +514,196 @@ void MapDamage3DView::prepareImageOverlay() {
     imageProjectionStatus_ = imageOverlay_ ?
         QStringLiteral("선택한 보정 영상을 모델의 가시 표면에 표시했습니다.") :
         QStringLiteral("영상 시야와 교차하는 모델 표면이 없습니다.");
+    if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+}
+void MapDamage3DView::prepareAllImageOverlays() {
+    if (allImagesReady_) return;
+    ++imageGeneration_;
+    const quint64 generation = imageGeneration_;
+    imageOverlays_.clear();
+    if (!surfaceImageSelection_) {
+        mosaicJob_.reset();
+        nextImageCamera_ = 0;
+        imageProjectionStatus_ = QStringLiteral("전체 영상 원본 중첩 중 · 0/%1장").arg(cameras_.size());
+        if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+        QTimer::singleShot(0, this, [this, generation] { buildNextOriginalImage(generation); });
+        return;
+    }
+    mosaicJob_ = std::make_shared<MosaicJob>();
+    vtkNew<vtkTriangleFilter> triangles;
+    triangles->SetInputData(model_);
+    triangles->Update();
+    mosaicJob_->surface = vtkSmartPointer<vtkPolyData>::New();
+    mosaicJob_->surface->DeepCopy(triangles->GetOutput());
+    for (const auto &camera : cameras_) {
+        if (camera.imagePath.isEmpty()) continue;
+        QImageReader reader(camera.imagePath);
+        reader.setAutoTransform(false);
+        const int transformation = int(reader.transformation());
+        QImage source = reader.read();
+        if (source.isNull()) continue;
+        MosaicJob::Photo photo;
+        photo.camera = camera;
+        photo.width = source.width();
+        photo.height = source.height();
+        photo.transformation = transformation;
+        photo.image = source.scaled(QSize(1024, 1024), Qt::KeepAspectRatio,
+                                    Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+        photo.coordinates->SetNumberOfComponents(2);
+        mosaicJob_->photos.append(std::move(photo));
+    }
+    imageProjectionStatus_ = QStringLiteral("영상 %1장 · 모델 표면 배치 중").arg(mosaicJob_->photos.size());
+    if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+    QTimer::singleShot(0, this, [this, generation] { buildNextMosaicChunk(generation); });
+}
+
+void MapDamage3DView::buildNextOriginalImage(quint64 generation) {
+    if (generation != imageGeneration_ || !showImage_ || !allImages_ ||
+        surfaceImageSelection_) return;
+    if (nextImageCamera_ >= cameras_.size()) {
+        allImagesReady_ = true;
+        imageProjectionStatus_ = QStringLiteral("원본 중첩 · 영상 %1장 검사 · %2장 표시")
+            .arg(cameras_.size()).arg(imageOverlays_.size());
+        if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+        renderScene();
+        return;
+    }
+    const auto &camera = cameras_[nextImageCamera_++];
+    if (!camera.imagePath.isEmpty() && QFileInfo::exists(camera.imagePath)) {
+        auto overlay = projectedImageActor(modelLocator_, camera.pose, camera.imagePath,
+            camera.fx, camera.fy, camera.cx, camera.cy, imageOpacity_ / 100.0, 48, 1024);
+        if (overlay) imageOverlays_.append(overlay);
+    }
+    imageProjectionStatus_ = QStringLiteral("전체 영상 원본 중첩 중 · %1/%2장")
+        .arg(nextImageCamera_).arg(cameras_.size());
+    if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+    QTimer::singleShot(0, this, [this, generation] { buildNextOriginalImage(generation); });
+}
+
+void MapDamage3DView::buildNextMosaicChunk(quint64 generation) {
+    if (generation != imageGeneration_ || !showImage_ || !allImages_ || !mosaicJob_) return;
+    auto &job = *mosaicJob_;
+    const vtkIdType cellCount = job.surface->GetNumberOfCells();
+    if (job.nextCell >= cellCount) {
+        const double white[]{1, 1, 1};
+        for (auto &photo : job.photos) {
+            if (!photo.triangles->GetNumberOfCells()) continue;
+            vtkNew<vtkPolyData> surface;
+            surface->SetPoints(photo.points);
+            surface->SetPolys(photo.triangles);
+            surface->GetPointData()->SetTCoords(photo.coordinates);
+            vtkNew<vtkImageData> image;
+            image->SetDimensions(photo.image.width(), photo.image.height(), 1);
+            image->AllocateScalars(VTK_UNSIGNED_CHAR, 3);
+            for (int y = 0; y < photo.image.height(); ++y)
+                std::memcpy(image->GetScalarPointer(0, photo.image.height()-1-y, 0),
+                    photo.image.constScanLine(y), size_t(photo.image.width())*3);
+            vtkNew<vtkTexture> texture;
+            texture->SetInputData(image);
+            texture->InterpolateOn();
+            texture->RepeatOff();
+            auto overlay = actor(surface, white, imageOpacity_ / 100.0);
+            overlay->SetTexture(texture);
+            overlay->GetProperty()->LightingOff();
+            imageOverlays_.append(overlay);
+        }
+        allImagesReady_ = true;
+        imageProjectionStatus_ = QStringLiteral("영상 %1장 검사 · %2장 모델에 표시")
+            .arg(job.photos.size()).arg(imageOverlays_.size());
+        mosaicJob_.reset();
+        if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+        renderScene();
+        return;
+    }
+    const vtkIdType endCell = std::min(cellCount, job.nextCell + 24);
+    for (; job.nextCell < endCell; ++job.nextCell) {
+        vtkCell *cell = job.surface->GetCell(job.nextCell);
+        if (!cell || cell->GetNumberOfPoints() != 3) continue;
+        std::array<QVector3D, 3> face;
+        for (int i = 0; i < 3; ++i) {
+            double point[3];
+            job.surface->GetPoint(cell->GetPointId(i), point);
+            face[i] = QVector3D(float(point[0]), float(point[1]), float(point[2]));
+        }
+        const QVector3D low(std::min({face[0].x(),face[1].x(),face[2].x()}),
+                            std::min({face[0].y(),face[1].y(),face[2].y()}),
+                            std::min({face[0].z(),face[1].z(),face[2].z()}));
+        const QVector3D high(std::max({face[0].x(),face[1].x(),face[2].x()}),
+                             std::max({face[0].y(),face[1].y(),face[2].y()}),
+                             std::max({face[0].z(),face[1].z(),face[2].z()}));
+        bool nearby = false;
+        for (const auto &photo : job.photos) {
+            const QVector3D position = photo.camera.pose.position;
+            const QVector3D closest(std::clamp(position.x(), low.x(), high.x()),
+                std::clamp(position.y(), low.y(), high.y()),
+                std::clamp(position.z(), low.z(), high.z()));
+            if ((position-closest).lengthSquared() <= 144) { nearby = true; break; }
+        }
+        if (!nearby) continue;
+        const double maxEdge = std::max({double((face[1]-face[0]).length()),
+            double((face[2]-face[1]).length()), double((face[0]-face[2]).length())});
+        const int divisions = std::clamp(int(std::ceil(maxEdge/0.16)), 1, 100);
+        const QVector3D normal = QVector3D::crossProduct(face[1]-face[0], face[2]-face[0]).normalized();
+        auto vertex = [&](int i, int j) {
+            return face[0] + (face[1]-face[0])*(float(i)/divisions) +
+                             (face[2]-face[0])*(float(j)/divisions);
+        };
+        auto addTriangle = [&](const QVector3D &a, const QVector3D &b, const QVector3D &c) {
+            const QVector3D center = (a+b+c)/3;
+            struct Candidate { int index; double score; std::array<QPointF, 3> pixels; };
+            QVector<Candidate> candidates;
+            for (int index = 0; index < job.photos.size(); ++index) {
+                const auto &photo = job.photos[index];
+                QPointF middle;
+                std::array<QPointF, 3> pixels;
+                if (!photo.project(center, &middle) || !photo.project(a, &pixels[0]) ||
+                    !photo.project(b, &pixels[1]) || !photo.project(c, &pixels[2])) continue;
+                const double margin = std::min({middle.x()/photo.width,
+                    middle.y()/photo.height, 1-middle.x()/photo.width, 1-middle.y()/photo.height});
+                const QVector3D toCamera = photo.camera.pose.position-center;
+                const double incidence = std::abs(QVector3D::dotProduct(normal, toCamera.normalized()));
+                if (incidence < 0.1) continue;
+                candidates.append({index, margin*4 + incidence + 0.2/(1+toCamera.length()), pixels});
+            }
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+                return a.score > b.score;
+            });
+            for (const auto &candidate : candidates) {
+                auto &photo = job.photos[candidate.index];
+                const QVector3D origin = photo.camera.pose.position;
+                const QVector3D direction = (center-origin).normalized();
+                const double start[3]{origin.x(), origin.y(), origin.z()};
+                const QVector3D beyond = center+direction*0.05f;
+                const double end[3]{beyond.x(), beyond.y(), beyond.z()};
+                double t = 0, hit[3], pcoords[3];
+                int subId = 0;
+                vtkIdType hitCell = -1;
+                if (!modelLocator_->IntersectWithLine(start, end, 1e-6, t, hit, pcoords, subId, hitCell) ||
+                    (QVector3D(float(hit[0]), float(hit[1]), float(hit[2]))-center).length() > 0.06f)
+                    continue;
+                const std::array<QVector3D, 3> corners{a,b,c};
+                std::array<vtkIdType, 3> ids;
+                for (int i = 0; i < 3; ++i) {
+                    const QVector3D raised = corners[i]+direction*0.004f;
+                    ids[i] = photo.points->InsertNextPoint(raised.x(), raised.y(), raised.z());
+                    photo.coordinates->InsertNextTuple2(candidate.pixels[i].x()/(photo.width-1),
+                        1-candidate.pixels[i].y()/(photo.height-1));
+                }
+                photo.triangles->InsertNextCell(3);
+                for (const auto id : ids) photo.triangles->InsertCellPoint(id);
+                break;
+            }
+        };
+        for (int i = 0; i < divisions; ++i) for (int j = 0; j < divisions-i; ++j) {
+            const QVector3D a = vertex(i,j), b = vertex(i+1,j), c = vertex(i,j+1);
+            addTriangle(a,b,c);
+            if (i+j+1 < divisions) addTriangle(b,vertex(i+1,j+1),c);
+        }
+    }
+    imageProjectionStatus_ = QStringLiteral("영상 %1장 · 모델 면 %2/%3 처리")
+        .arg(job.photos.size()).arg(job.nextCell).arg(cellCount);
+    if (imageProjectionChanged) imageProjectionChanged(imageProjectionStatus_);
+    QTimer::singleShot(0, this, [this, generation] { buildNextMosaicChunk(generation); });
 }
 void MapDamage3DView::fit() {
     if (!model_ || !model_->GetNumberOfPoints()) return;
@@ -526,7 +795,10 @@ void MapDamage3DView::renderScene(bool refit) {
         if (wireframe_) partActor->GetProperty()->SetRepresentationToWireframe();
         renderer_->AddActor(partActor);
     }
-    if (showImage_ && imageOverlay_) renderer_->AddActor(imageOverlay_);
+    if (showImage_) {
+        if (allImages_) for (const auto &overlay : imageOverlays_) renderer_->AddActor(overlay);
+        else if (imageOverlay_) renderer_->AddActor(imageOverlay_);
+    }
     if (showCloud_ && cloudActor_) renderer_->AddActor(cloudActor_);
     if (!stale_) for (const auto &damage : batch_.items) {
         if (damage.status != QStringLiteral("PROJECTED") ||

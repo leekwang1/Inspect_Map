@@ -27,6 +27,7 @@
 #include <QBuffer>
 #include <QImage>
 #include <QImageReader>
+#include <QJsonDocument>
 #include <QInputDialog>
 #include <QItemSelectionModel>
 #include <QImageIOHandler>
@@ -699,6 +700,11 @@ public:
         show3DCameras_ = new QCheckBox(QStringLiteral("촬영 위치"));
         show3DFrustum_ = new QCheckBox(QStringLiteral("프러스텀 · 근사"));
         show3DImage_ = new QCheckBox(QStringLiteral("영상 투영"));
+        imageMode3D_ = new QComboBox;
+        imageMode3D_->addItem(QStringLiteral("한 장"));
+        imageMode3D_->addItem(QStringLiteral("전체 영상 · 원본 중첩"));
+        imageMode3D_->addItem(QStringLiteral("전체 영상 · 표면별 선택"));
+        imageMode3D_->setEnabled(false);
         wire3D_ = new QCheckBox(QStringLiteral("모델 와이어"));
         camera3D_ = new QComboBox;
         camera3D_->setMinimumWidth(150);
@@ -716,6 +722,7 @@ public:
         auto *fit3D = new QPushButton(QStringLiteral("맞춤"));
         for (auto *box : {show3DCloud_, show3DCameras_, show3DFrustum_, show3DImage_})
             threeBar->addWidget(box);
+        threeBar->addWidget(imageMode3D_);
         threeBar->addStretch();
         threeLayout->addLayout(threeBar);
         auto *threeOptions = new QHBoxLayout;
@@ -754,9 +761,19 @@ public:
         connect(show3DFrustum_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowFrustum);
         connect(show3DImage_, &QCheckBox::toggled, this, [this](bool show) {
             imageOpacity3D_->setEnabled(show);
+            imageMode3D_->setEnabled(show);
             threeView_->setShowImage(show);
             if (show) statusBar()->showMessage(threeView_->imageProjectionStatus(), 6000);
         });
+        connect(imageMode3D_, &QComboBox::currentIndexChanged, this, [this](int index) {
+            const bool all = index != 0;
+            camera3D_->setEnabled(!all && camera3D_->count() > 0);
+            threeView_->setSurfaceImageSelection(index == 2);
+            threeView_->setAllImages(all);
+        });
+        threeView_->imageProjectionChanged = [this](const QString &status) {
+            statusBar()->showMessage(status);
+        };
         connect(imageOpacity3D_, &QSlider::valueChanged, threeView_, &MapDamage3DView::setImageOpacity);
         connect(modelOpacity3D_, &QSlider::valueChanged, threeView_, &MapDamage3DView::setModelOpacity);
         connect(wire3D_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setWireframe);
@@ -954,14 +971,21 @@ public:
     }
 
     void runForBatch() { runProjection(false); }
-    void show3DForCapture(bool overlays) {
+    void show3DForCapture(bool overlays, bool allImages = false, bool singleImage = false,
+                          bool surfaceImages = false) {
         views_->setCurrentWidget(threePage_);
+        if (allImages || surfaceImages) {
+            imageMode3D_->setCurrentIndex(surfaceImages ? 2 : 1);
+            show3DImage_->setChecked(true);
+        }
+        if (singleImage) show3DImage_->setChecked(true);
         if (overlays) {
             show3DCloud_->setChecked(true);
             show3DCameras_->setChecked(true);
             show3DFrustum_->setChecked(true);
         }
     }
+    bool all3DImagesReady() const { return threeView_->allImagesReady(); }
     void setMode(const QString &mode) { mode_->setCurrentIndex(mode == QStringLiteral("unroll") ? 1 : 0); }
     void exportForBatch(const QString &part, const QString &path) { writePartPdf(part, path); }
     bool exportHtmlForBatch(const QString &part, const QString &path) { return writePartHtml(part, path); }
@@ -1020,6 +1044,56 @@ private:
         return true;
     }
 
+    void orientDrawings() {
+        QHash<QString, QVector3D> cameraOrigins, drawingSums, faceSums;
+        QHash<QString, int> drawingCounts, faceCounts;
+        if (dataset_->currentIndex() >= 0 && !batch_.registrationId.isEmpty()) {
+            const QString connection = QStringLiteral("map-editor-drawing-view");
+            {
+                auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+                db.setDatabaseName(projectDb_);
+                if (db.open()) {
+                    QSqlQuery poses(db);
+                    poses.prepare(QStringLiteral("SELECT i.image_id,p.pose_json FROM image i "
+                        "JOIN camera_pose p ON p.image_id=i.image_id WHERE i.dataset_id=? "
+                        "AND p.pose_stage='MODEL_ALIGNED' AND p.status='VALID'"));
+                    poses.addBindValue(dataset_->currentData().toString());
+                    if (poses.exec()) while (poses.next()) {
+                        const auto pose = QJsonDocument::fromJson(poses.value(1).toByteArray()).object();
+                        if (pose.value(QStringLiteral("registration_id")).toString() != batch_.registrationId)
+                            continue;
+                        const auto position = pose.value(QStringLiteral("position")).toObject();
+                        if (position.isEmpty()) continue;
+                        cameraOrigins.insert(poses.value(0).toString(),
+                            QVector3D(float(position.value(QStringLiteral("x")).toDouble()),
+                                      float(position.value(QStringLiteral("y")).toDouble()),
+                                      float(position.value(QStringLiteral("z")).toDouble())));
+                    }
+                    db.close();
+                }
+            }
+            QSqlDatabase::removeDatabase(connection);
+        }
+        for (const auto &item : batch_.items) {
+            if (item.status != QStringLiteral("PROJECTED") || !cameraOrigins.contains(item.imageId))
+                continue;
+            const QVector3D camera = cameraOrigins.value(item.imageId);
+            if (!item.drawingId.isEmpty()) {
+                drawingSums[item.drawingId] += camera;
+                ++drawingCounts[item.drawingId];
+            }
+            if (!item.faceId.isEmpty()) {
+                faceSums[item.faceId] += camera;
+                ++faceCounts[item.faceId];
+            }
+        }
+        for (auto it = drawingSums.begin(); it != drawingSums.end(); ++it)
+            it.value() /= float(drawingCounts.value(it.key()));
+        for (auto it = faceSums.begin(); it != faceSums.end(); ++it)
+            it.value() /= float(faceCounts.value(it.key()));
+        engine_.orientToCameras(drawingSums, faceSums);
+    }
+
     void loadBatch() {
         batch_ = {};
         if (!projectDb_.isEmpty() && !inspectionId_.isEmpty() && dataset_->currentIndex() >= 0) {
@@ -1027,6 +1101,7 @@ private:
             if (!InspectionMapWorkflow::active(projectDb_, inspectionId_, dataset_->currentData().toString(),
                                                &batch_, &error)) statusBar()->showMessage(error);
         }
+        orientDrawings();
         refreshParts();
         updateReviewInfo();
         refresh3D(true);
@@ -1084,7 +1159,7 @@ private:
                 if (previousIndex >= 0) camera3D_->setCurrentIndex(previousIndex);
             }
             threeView_->setSelectedCamera(camera3D_->currentData().toString());
-            camera3D_->setEnabled(!names.isEmpty());
+            camera3D_->setEnabled(!names.isEmpty() && imageMode3D_->currentIndex() == 0);
             show3DCameras_->setEnabled(!names.isEmpty());
             show3DFrustum_->setEnabled(!names.isEmpty());
             show3DImage_->setEnabled(!names.isEmpty());
@@ -1714,7 +1789,7 @@ private:
     QCheckBox *show3DCloud_ = nullptr, *show3DCameras_ = nullptr;
     QCheckBox *show3DFrustum_ = nullptr, *show3DImage_ = nullptr, *wire3D_ = nullptr;
     QSlider *imageOpacity3D_ = nullptr, *modelOpacity3D_ = nullptr;
-    QComboBox *camera3D_ = nullptr;
+    QComboBox *camera3D_ = nullptr, *imageMode3D_ = nullptr;
     QGraphicsScene *scene_ = nullptr;
     DrawingView *view_ = nullptr;
 };
@@ -1728,15 +1803,21 @@ int main(int argc, char *argv[]) {
     const int captureIndex = args.indexOf(QStringLiteral("--capture-ui"));
     const int exportIndex = args.indexOf(QStringLiteral("--export-part"));
     const int outputIndex = args.indexOf(QStringLiteral("--output"));
-    const bool capture3D = args.contains(QStringLiteral("--capture-3d"));
+    const bool captureAllImages = args.contains(QStringLiteral("--capture-3d-all"));
+    const bool captureSurfaceImages = args.contains(QStringLiteral("--capture-3d-surface"));
+    const bool captureSingleImage = args.contains(QStringLiteral("--capture-3d-image"));
+    const bool capture3D = args.contains(QStringLiteral("--capture-3d")) ||
+                           captureAllImages || captureSurfaceImages || captureSingleImage;
     const bool capture3DOverlays = args.contains(QStringLiteral("--capture-3d-overlays"));
     MapWindow window(projectIndex >= 0 && projectIndex + 1 < args.size() ? args[projectIndex + 1] : QString(),
                      inspectionIndex >= 0 && inspectionIndex + 1 < args.size() ? args[inspectionIndex + 1] : QString());
     const int modeIndex = args.indexOf(QStringLiteral("--mode"));
     if (modeIndex >= 0 && modeIndex + 1 < args.size()) window.setMode(args[modeIndex + 1]);
     window.show();
-    if (capture3D) QTimer::singleShot(0, &window, [&window, capture3DOverlays] {
-        window.show3DForCapture(capture3DOverlays);
+    if (capture3D) QTimer::singleShot(0, &window, [&window, capture3DOverlays, captureAllImages,
+                                                   captureSingleImage, captureSurfaceImages] {
+        window.show3DForCapture(capture3DOverlays, captureAllImages, captureSingleImage,
+                                captureSurfaceImages);
     });
     if (args.contains(QStringLiteral("--run-projection"))) {
         QTimer::singleShot(0, &window, [&window, args, captureIndex, exportIndex, outputIndex] {
@@ -1754,10 +1835,21 @@ int main(int argc, char *argv[]) {
     }
     else if (captureIndex >= 0 && captureIndex + 1 < args.size()) {
         const QString path = args[captureIndex + 1];
-        QTimer::singleShot(capture3D ? 4500 : 800, &window, [&window, path] {
-            window.grab().save(path);
-            QApplication::quit();
-        });
+        if (captureAllImages || captureSurfaceImages) {
+            auto *timer = new QTimer(&window);
+            timer->setInterval(500);
+            QObject::connect(timer, &QTimer::timeout, &window, [&window, timer, path] {
+                if (!window.all3DImagesReady()) return;
+                timer->stop();
+                window.grab().save(path);
+                QApplication::quit();
+            });
+            timer->start();
+            QTimer::singleShot(180000, &window, [] { QApplication::quit(); });
+        } else QTimer::singleShot(capture3D ? 4500 : 800, &window, [&window, path] {
+                window.grab().save(path);
+                QApplication::quit();
+            });
     }
     return app.exec();
 }

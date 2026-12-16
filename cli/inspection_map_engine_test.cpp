@@ -43,6 +43,31 @@ int main(int argc, char *argv[]) {
     QPointF mappedPoint;
     if (!sheet->point(sheet->faces.first().faceId, mapped.source.a, &mappedPoint) ||
         (mappedPoint-mapped.a).manhattanLength() > 0.001) return 11;
+    const QString frontDrawing = QStringLiteral("SP-PY3-LSH-R03-IN-FR");
+    const QString frontFace = QStringLiteral("SP-PY3-LSH-R03-IN-FR-02");
+    const QVector3D insideCamera(0, -0.65f, 10);
+    engine.orientToCameras({{frontDrawing, insideCamera}}, {{frontFace, insideCamera}});
+    const auto *orientedDrawing = engine.drawing(frontDrawing);
+    if (!orientedDrawing || orientedDrawing->horizontalSign != -1 ||
+        InspectionMapEngine::drawingPoint(*orientedDrawing, QVector3D(0.5f, -1.35f, 10)).x() >= 0)
+        return 18;
+    const auto *orientedSheet = engine.unrollSheet(QStringLiteral("SP-PY3-LSH|IN"));
+    bool checkedFront = false;
+    if (orientedSheet) for (const auto &face : orientedSheet->faces) {
+        if (face.faceId != frontFace) continue;
+        for (const auto &triangle : face.triangles) {
+            if (std::abs(triangle.source.b.x()-triangle.source.a.x()) < 0.05f) continue;
+            QPointF a, b;
+            if (!orientedSheet->point(frontFace, triangle.source.a, &a) ||
+                !orientedSheet->point(frontFace, triangle.source.b, &b) ||
+                (triangle.source.b.x()-triangle.source.a.x())*(b.x()-a.x()) >= 0) return 25;
+            checkedFront = true;
+            break;
+        }
+    }
+    if (!checkedFront) return 26;
+    engine.orientToCameras({}, {});
+    if (engine.drawing(frontDrawing)->horizontalSign != 1) return 27;
     qInfo() << "Parts" << engine.parts().size() << "faces" << engine.triangleCount()
             << "drawings" << engine.drawings().size() << "unroll sheets" << engine.unrollSheets().size()
             << "LSH exterior faces" << sheet->faces.size();

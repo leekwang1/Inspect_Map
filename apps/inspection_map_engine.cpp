@@ -427,6 +427,7 @@ bool readDxf(const QString &path, const QMatrix4x4 &matrix, MapDrawing *drawing,
 
 bool InspectionMapEngine::load(const QString &root, QString *error) {
     triangles_.clear(); drawings_.clear(); faceDrawing_.clear(); unrollSheets_.clear();
+    baseUnrollSheets_.clear();
     const QDir source(root);
     const QString modelRoot = source.exists(QStringLiteral("model")) ? source.filePath(QStringLiteral("model")) : root;
     QDirIterator objects(modelRoot, {QStringLiteral("*.obj")}, QDir::Files, QDirIterator::Subdirectories);
@@ -507,7 +508,69 @@ bool InspectionMapEngine::load(const QString &root, QString *error) {
         if (!generated.faces.isEmpty()) unrollSheets_.append(std::move(generated));
     }
     std::sort(unrollSheets_.begin(), unrollSheets_.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
+    baseUnrollSheets_ = unrollSheets_;
     return true;
+}
+
+void InspectionMapEngine::orientToCameras(const QHash<QString, QVector3D> &drawingCameras,
+                                           const QHash<QString, QVector3D> &faceCameras) {
+    for (auto &drawing : drawings_) {
+        drawing.horizontalSign = 1;
+        if (drawing.verticalAxis != 2 || !drawingCameras.contains(drawing.id)) continue;
+        QVector3D center;
+        int count = 0;
+        for (const auto &line : drawing.lines) for (const auto &point : line) {
+            center += point;
+            ++count;
+        }
+        if (!count) continue;
+        center /= float(count);
+        const QVector3D right = QVector3D::crossProduct(
+            center - drawingCameras.value(drawing.id), QVector3D(0, 0, 1));
+        const double component = drawing.horizontalAxis == 0 ? right.x() : right.y();
+        if (std::abs(component) > 0.01) drawing.horizontalSign = component < 0 ? -1 : 1;
+    }
+
+    unrollSheets_ = baseUnrollSheets_;
+    for (auto &sheet : unrollSheets_) {
+        QHash<QString, double> facing;
+        for (const auto &face : sheet.faces) {
+            if (!faceCameras.contains(face.faceId)) continue;
+            const QString group = sheet.parts.size() > 1 ? face.direction : QStringLiteral("all");
+            for (const auto &triangle : face.triangles) {
+                const QVector3D sourceEdges[]{triangle.source.b-triangle.source.a,
+                                              triangle.source.c-triangle.source.a};
+                const QPointF mappedEdges[]{triangle.b-triangle.a, triangle.c-triangle.a};
+                const double determinant = mappedEdges[0].x()*mappedEdges[1].y() -
+                                           mappedEdges[1].x()*mappedEdges[0].y();
+                if (std::abs(determinant) < 1e-8) continue;
+                const QVector3D tangent = (sourceEdges[0]*float(mappedEdges[1].y()) -
+                                           sourceEdges[1]*float(mappedEdges[0].y())) / float(determinant);
+                const QVector3D center = (triangle.source.a+triangle.source.b+triangle.source.c)/3;
+                const QVector3D right = QVector3D::crossProduct(
+                    center-faceCameras.value(face.faceId), QVector3D(0, 0, 1));
+                const double alignment = QVector3D::dotProduct(right.normalized(), tangent.normalized());
+                if (std::isfinite(alignment)) facing[group] += alignment;
+                break;
+            }
+        }
+        for (auto &face : sheet.faces) {
+            const QString group = sheet.parts.size() > 1 ? face.direction : QStringLiteral("all");
+            if (facing.value(group) >= -0.01) continue;
+            double low = std::numeric_limits<double>::infinity(), high = -low;
+            for (const auto &other : sheet.faces)
+                if ((sheet.parts.size() > 1 ? other.direction : QStringLiteral("all")) == group)
+                    for (const auto &point : other.outline) {
+                        low = std::min(low, point.x()); high = std::max(high, point.x());
+                    }
+            if (!(low < high)) continue;
+            auto flip = [low, high](QPointF &point) { point.setX(low+high-point.x()); };
+            for (auto &point : face.outline) flip(point);
+            for (auto &triangle : face.triangles) {
+                flip(triangle.a); flip(triangle.b); flip(triangle.c);
+            }
+        }
+    }
 }
 
 MapHit InspectionMapEngine::cast(const QVector3D &origin, const QVector3D &direction) const {
@@ -579,7 +642,8 @@ bool UnrollSheet::point(const QString &faceId, const QVector3D &world, QPointF *
 }
 
 QPointF InspectionMapEngine::drawingPoint(const MapDrawing &drawing, const QVector3D &point) {
-    return {coordinate(point, drawing.horizontalAxis), -coordinate(point, drawing.verticalAxis)};
+    return {drawing.horizontalSign * coordinate(point, drawing.horizontalAxis),
+            -coordinate(point, drawing.verticalAxis)};
 }
 
 QVector3D InspectionMapEngine::cameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
