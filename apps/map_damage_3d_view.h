@@ -29,6 +29,8 @@ public:
     QStringList modelPartIds() const;
     void setVisibleModelParts(const QSet<QString> &parts);
     void setSelectedDamages(const QSet<QString> &ids);
+    void setExternalDamages(const QList<ProjectedDamage> &damages);
+    void setShowExternalDamages(bool show);
     void setShowCloud(bool show);
     void setShowCameras(bool show);
     void setShowFrustum(bool show);
@@ -80,6 +82,7 @@ private:
     QHash<QString, vtkSmartPointer<vtkPolyData>> modelParts_;
     QHash<QString, vtkSmartPointer<vtkActor>> damageActors_;
     QHash<vtkActor *, QString> actorIds_;
+    QList<ProjectedDamage> externalDamages_;
     QList<Camera> cameras_;
     ProjectionBatch batch_;
     QString modelRoot_, cloudPath_, registrationId_, selectedCameraId_, projectedImageId_;
@@ -93,6 +96,7 @@ private:
     bool surfaceImageSelection_ = false;
     bool allImagesReady_ = false;
     bool wireframe_ = false, fitted_ = false;
+    bool showExternalDamages_ = false;
     std::shared_ptr<MosaicJob> mosaicJob_;
     quint64 imageGeneration_ = 0;
     int nextImageCamera_ = 0;

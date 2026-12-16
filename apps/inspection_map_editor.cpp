@@ -55,6 +55,7 @@
 #include <functional>
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace {
 class DrawingView : public QGraphicsView {
@@ -617,6 +618,67 @@ bool writeXlsx(const QString &path, const QVector<const ProjectedDamage *> &dama
     return file.write(archive) == archive.size() && file.commit();
 }
 
+bool readModelDamageJson(const QString &path, QList<ProjectedDamage> *damages, QString *error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) { if (error) *error = file.errorString(); return false; }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (error) *error = QStringLiteral("JSON 형식이 올바르지 않습니다: ") + parseError.errorString();
+        return false;
+    }
+    const QJsonObject root = document.object();
+    const QJsonObject coordinates = root.value(QStringLiteral("coordinate_system")).toObject();
+    if (root.value(QStringLiteral("schema")).toString() != QStringLiteral("inspectmap.model_damage.v1") ||
+        coordinates.value(QStringLiteral("frame")).toString() != QStringLiteral("MODEL") ||
+        coordinates.value(QStringLiteral("unit")).toString() != QStringLiteral("m") ||
+        !root.value(QStringLiteral("damages")).isArray()) {
+        if (error) *error = QStringLiteral("InspectMap 모델 좌표계(m) 3D 손상 JSON이 아닙니다.");
+        return false;
+    }
+    QList<ProjectedDamage> parsed;
+    for (const auto &damageValue : root.value(QStringLiteral("damages")).toArray()) {
+        const QJsonObject damage = damageValue.toObject();
+        const QJsonObject geometry = damage.value(QStringLiteral("geometry")).toObject();
+        if (!damageValue.isObject() || geometry.value(QStringLiteral("type")).toString() !=
+            QStringLiteral("MultiPath3D") || !geometry.value(QStringLiteral("paths_xyz")).isArray()) {
+            if (error) *error = QStringLiteral("손상 형상(MultiPath3D)이 올바르지 않습니다.");
+            return false;
+        }
+        ProjectedDamage item;
+        item.objectId = damage.value(QStringLiteral("damage_id")).toString();
+        item.partId = damage.value(QStringLiteral("part_id")).toString();
+        for (const auto &pathValue : geometry.value(QStringLiteral("paths_xyz")).toArray()) {
+            if (!pathValue.isArray()) { if (error) *error = QStringLiteral("손상 경로가 배열이 아닙니다."); return false; }
+            QVector<QVector3D> pathPoints;
+            for (const auto &pointValue : pathValue.toArray()) {
+                const QJsonArray xyz = pointValue.toArray();
+                if (!pointValue.isArray() || xyz.size() != 3 ||
+                    !xyz[0].isDouble() || !xyz[1].isDouble() || !xyz[2].isDouble()) {
+                    if (error) *error = QStringLiteral("손상 좌표가 [x, y, z] 형식이 아닙니다.");
+                    return false;
+                }
+                const QVector3D point(float(xyz[0].toDouble()), float(xyz[1].toDouble()),
+                                      float(xyz[2].toDouble()));
+                if (!std::isfinite(point.x()) || !std::isfinite(point.y()) || !std::isfinite(point.z())) {
+                    if (error) *error = QStringLiteral("손상 좌표에 유효하지 않은 숫자가 있습니다.");
+                    return false;
+                }
+                pathPoints.append(point);
+            }
+            if (!pathPoints.isEmpty()) item.paths.append(pathPoints);
+        }
+        if (item.paths.isEmpty()) {
+            if (error) *error = QStringLiteral("좌표가 없는 손상이 있습니다.");
+            return false;
+        }
+        parsed.append(item);
+    }
+    if (parsed.isEmpty()) { if (error) *error = QStringLiteral("표시할 손상이 없습니다."); return false; }
+    *damages = parsed;
+    return true;
+}
+
 class MapWindow : public QMainWindow {
 public:
     MapWindow(const QString &projectDb, const QString &inspectionId) : projectDb_(projectDb), inspectionId_(inspectionId) {
@@ -720,9 +782,17 @@ public:
         modelOpacity3D_->setFixedWidth(120);
         modelOpacity3D_->setToolTip(QStringLiteral("표시된 모델 부재의 불투명도"));
         auto *fit3D = new QPushButton(QStringLiteral("맞춤"));
+        openDamageJson3D_ = new QPushButton(QStringLiteral("3D JSON 열기"));
+        clearDamageJson3D_ = new QPushButton(QStringLiteral("JSON 지우기"));
+        showDamageJson3D_ = new QCheckBox(QStringLiteral("JSON 손상"));
+        showDamageJson3D_->setEnabled(false);
+        clearDamageJson3D_->setEnabled(false);
         for (auto *box : {show3DCloud_, show3DCameras_, show3DFrustum_, show3DImage_})
             threeBar->addWidget(box);
         threeBar->addWidget(imageMode3D_);
+        threeBar->addWidget(openDamageJson3D_);
+        threeBar->addWidget(showDamageJson3D_);
+        threeBar->addWidget(clearDamageJson3D_);
         threeBar->addStretch();
         threeLayout->addLayout(threeBar);
         auto *threeOptions = new QHBoxLayout;
@@ -737,6 +807,9 @@ public:
         threeStatus_ = new QLabel(QStringLiteral("확정 정합과 3D 투영 결과를 불러옵니다."));
         threeStatus_->setWordWrap(true);
         threeLayout->addWidget(threeStatus_);
+        jsonStatus3D_ = new QLabel;
+        jsonStatus3D_->setVisible(false);
+        threeLayout->addWidget(jsonStatus3D_);
         threeView_ = new MapDamage3DView;
         auto *threeContent = new QHBoxLayout;
         auto *modelPanel = new QVBoxLayout;
@@ -756,6 +829,15 @@ public:
         threeLayout->addLayout(threeContent, 1);
         views_->addTab(threePage_, QStringLiteral("3D 손상 검토"));
         connect(views_, &QTabWidget::currentChanged, this, [this] { refresh3D(true); });
+        connect(openDamageJson3D_, &QPushButton::clicked, this, [this] { openDamageJson3D(); });
+        connect(showDamageJson3D_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowExternalDamages);
+        connect(clearDamageJson3D_, &QPushButton::clicked, this, [this] {
+            showDamageJson3D_->setChecked(false);
+            threeView_->setExternalDamages({});
+            showDamageJson3D_->setEnabled(false);
+            clearDamageJson3D_->setEnabled(false);
+            jsonStatus3D_->setVisible(false);
+        });
         connect(show3DCloud_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCloud);
         connect(show3DCameras_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowCameras);
         connect(show3DFrustum_, &QCheckBox::toggled, threeView_, &MapDamage3DView::setShowFrustum);
@@ -1122,6 +1204,13 @@ private:
             const bool ok = threeView_->load(projectDb_, inspectionId_, datasetId, modelRoot_, batch_, &error);
             QApplication::restoreOverrideCursor();
             if (!ok) { threeStatus_->setText(QStringLiteral("3D 모델 읽기 실패: ") + error); return; }
+            if (first3DView) {
+                showDamageJson3D_->setChecked(false);
+                threeView_->setExternalDamages({});
+                showDamageJson3D_->setEnabled(false);
+                clearDamageJson3D_->setEnabled(false);
+                jsonStatus3D_->setVisible(false);
+            }
             const QStringList modelIds = threeView_->modelPartIds();
             QStringList listedIds;
             QSet<QString> checkedIds;
@@ -1652,6 +1741,26 @@ private:
         else statusBar()->showMessage(QStringLiteral("Excel 출력: ") + path, 6000);
     }
 
+    void openDamageJson3D() {
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("3D 손상 JSON 열기"),
+            QDir(QFileInfo(projectDb_).absolutePath()).filePath(QStringLiteral("model_damage_3d.json")),
+            QStringLiteral("JSON (*.json)"));
+        if (path.isEmpty()) return;
+        QList<ProjectedDamage> damages;
+        QString error;
+        if (!readModelDamageJson(path, &damages, &error)) {
+            QMessageBox::warning(this, QStringLiteral("3D JSON 읽기 실패"), error);
+            return;
+        }
+        threeView_->setExternalDamages(damages);
+        showDamageJson3D_->setEnabled(true);
+        clearDamageJson3D_->setEnabled(true);
+        showDamageJson3D_->setChecked(true);
+        jsonStatus3D_->setText(QStringLiteral("JSON 손상 %1건 · %2")
+            .arg(damages.size()).arg(QFileInfo(path).fileName()));
+        jsonStatus3D_->setVisible(true);
+    }
+
     void exportModelDamageJson() {
         if (batch_.runId.isEmpty() || dataset_->currentData().toString().isEmpty()) {
             QMessageBox::information(this, QStringLiteral("투영 결과 없음"),
@@ -1786,10 +1895,13 @@ private:
     MapDamage3DView *threeView_ = nullptr;
     QListWidget *modelParts3D_ = nullptr;
     QLabel *threeStatus_ = nullptr;
+    QLabel *jsonStatus3D_ = nullptr;
     QCheckBox *show3DCloud_ = nullptr, *show3DCameras_ = nullptr;
     QCheckBox *show3DFrustum_ = nullptr, *show3DImage_ = nullptr, *wire3D_ = nullptr;
     QSlider *imageOpacity3D_ = nullptr, *modelOpacity3D_ = nullptr;
     QComboBox *camera3D_ = nullptr, *imageMode3D_ = nullptr;
+    QPushButton *openDamageJson3D_ = nullptr, *clearDamageJson3D_ = nullptr;
+    QCheckBox *showDamageJson3D_ = nullptr;
     QGraphicsScene *scene_ = nullptr;
     DrawingView *view_ = nullptr;
 };

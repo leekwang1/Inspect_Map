@@ -70,24 +70,34 @@ vtkSmartPointer<vtkActor> actor(vtkPolyData *geometry, const double color[3], do
     return result;
 }
 
-vtkSmartPointer<vtkActor> damageActor(const ProjectedDamage &damage) {
+vtkSmartPointer<vtkActor> damageActor(const ProjectedDamage &damage, bool external = false) {
     vtkNew<vtkPoints> points;
     vtkNew<vtkCellArray> lines;
+    vtkNew<vtkCellArray> vertices;
     for (const auto &path : damage.paths) {
+        if (path.size() == 1) {
+            vertices->InsertNextCell(1);
+            vertices->InsertCellPoint(points->InsertNextPoint(path[0].x(), path[0].y(), path[0].z()));
+            continue;
+        }
         if (path.size() < 2) continue;
         lines->InsertNextCell(path.size());
         for (const auto &point : path)
             lines->InsertCellPoint(points->InsertNextPoint(point.x(), point.y(), point.z()));
     }
-    if (!lines->GetNumberOfCells()) return nullptr;
+    if (!lines->GetNumberOfCells() && !vertices->GetNumberOfCells()) return nullptr;
     vtkNew<vtkPolyData> geometry;
     geometry->SetPoints(points);
     geometry->SetLines(lines);
-    const double red[]{0.95, 0.23, 0.19};
-    auto result = actor(geometry, red, 1.0);
-    result->GetProperty()->SetLineWidth(5.0);
+    geometry->SetVerts(vertices);
+    const double color[]{external ? 0.72 : 0.95, external ? 1.0 : 0.23,
+                         external ? 0.02 : 0.19};
+    auto result = actor(geometry, color, 1.0);
+    result->GetProperty()->SetLineWidth(external ? 7.0 : 5.0);
+    result->GetProperty()->SetPointSize(external ? 9.0 : 5.0);
     result->GetProperty()->LightingOff();
-    result->PickableOn();
+    if (external) result->PickableOff();
+    else result->PickableOn();
     return result;
 }
 
@@ -436,6 +446,15 @@ void MapDamage3DView::setSelectedDamages(const QSet<QString> &ids) {
         setDamageSelected(it.value(), selected);
     }
     renderWindow()->Render();
+}
+void MapDamage3DView::setExternalDamages(const QList<ProjectedDamage> &damages) {
+    externalDamages_ = damages;
+    renderScene();
+}
+void MapDamage3DView::setShowExternalDamages(bool show) {
+    if (showExternalDamages_ == show) return;
+    showExternalDamages_ = show;
+    renderScene();
 }
 void MapDamage3DView::setShowCloud(bool show) { showCloud_ = show; if (show) loadCloud(); renderScene(); }
 void MapDamage3DView::setShowCameras(bool show) { showCameras_ = show; renderScene(); }
@@ -800,7 +819,12 @@ void MapDamage3DView::renderScene(bool refit) {
         else if (imageOverlay_) renderer_->AddActor(imageOverlay_);
     }
     if (showCloud_ && cloudActor_) renderer_->AddActor(cloudActor_);
-    if (!stale_) for (const auto &damage : batch_.items) {
+    if (showExternalDamages_) for (const auto &damage : externalDamages_) {
+        if (!damage.partId.isEmpty() && !visibleModelParts_.contains(damage.partId)) continue;
+        auto overlay = damageActor(damage, true);
+        if (overlay) renderer_->AddActor(overlay);
+    }
+    if (!showExternalDamages_ && !stale_) for (const auto &damage : batch_.items) {
         if (damage.status != QStringLiteral("PROJECTED") ||
             damage.reviewState == QStringLiteral("DEFERRED") ||
             (!damage.partId.isEmpty() && !visibleModelParts_.contains(damage.partId)) ||
