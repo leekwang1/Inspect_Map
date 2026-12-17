@@ -1030,6 +1030,9 @@ public:
         auto *jsonButton = new QPushButton(QStringLiteral("전체 3D 손상 JSON"));
         connect(jsonButton, &QPushButton::clicked, this, [this] { exportModelDamageJson(); });
         exportLayout->addWidget(jsonButton);
+        auto *cameraButton = new QPushButton(QStringLiteral("카메라·보정 영상 내보내기"));
+        connect(cameraButton, &QPushButton::clicked, this, [this] { exportCameraProjection(); });
+        exportLayout->addWidget(cameraButton);
         detailLayout->addWidget(exportBox);
         detailLayout->addStretch();
         detailScroll->setWidget(detailPanel);
@@ -1780,6 +1783,30 @@ private:
         }
         QMessageBox::information(this, QStringLiteral("JSON 출력 완료"),
             QStringLiteral("모델 좌표계 손상 %1건을 저장했습니다.\n%2").arg(count).arg(path));
+    }
+
+    void exportCameraProjection() {
+        if (projectDb_.isEmpty() || inspectionId_.isEmpty() || dataset_->currentIndex() < 0) {
+            QMessageBox::information(this, QStringLiteral("프로젝트 없음"),
+                QStringLiteral("프로젝트와 데이터 세트를 먼저 선택하십시오."));
+            return;
+        }
+        const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("카메라·보정 영상 내보내기"),
+            QDir(QFileInfo(projectDb_).absolutePath()).filePath(QStringLiteral("camera_projection.json")),
+            QStringLiteral("JSON (*.json)"));
+        if (path.isEmpty()) return;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        int count = 0;
+        QString error;
+        const bool ok = InspectionMapWorkflow::exportCameraProjectionPackage(projectDb_, inspectionId_,
+            dataset_->currentData().toString(), path, &count, &error);
+        QApplication::restoreOverrideCursor();
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("카메라 정보 내보내기 실패"), error);
+            return;
+        }
+        QMessageBox::information(this, QStringLiteral("내보내기 완료"),
+            QStringLiteral("보정 영상 %1장과 카메라 정보를 저장했습니다.\n%2").arg(count).arg(path));
     }
 
     bool writePartHtml(const QString &part, const QString &path) {

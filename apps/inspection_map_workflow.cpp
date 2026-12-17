@@ -1,6 +1,7 @@
 #include "inspection_map_workflow.h"
 
 #include <QDateTime>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -22,6 +23,44 @@
 #include <limits>
 
 namespace {
+QJsonArray imageTransformMatrix(int transformation) {
+    switch (transformation) {
+    case 1: return QJsonArray{QJsonArray{-1, 0}, QJsonArray{0, 1}};
+    case 2: return QJsonArray{QJsonArray{1, 0}, QJsonArray{0, -1}};
+    case 3: return QJsonArray{QJsonArray{-1, 0}, QJsonArray{0, -1}};
+    case 4: return QJsonArray{QJsonArray{0, -1}, QJsonArray{1, 0}};
+    case 5: return QJsonArray{QJsonArray{0, 1}, QJsonArray{1, 0}};
+    case 6: return QJsonArray{QJsonArray{0, -1}, QJsonArray{-1, 0}};
+    case 7: return QJsonArray{QJsonArray{0, 1}, QJsonArray{-1, 0}};
+    default: return QJsonArray{QJsonArray{1, 0}, QJsonArray{0, 1}};
+    }
+}
+
+bool copyImageWithHash(const QString &source, const QString &target,
+                       QString *sha256, QString *error) {
+    QFile input(source);
+    QSaveFile output(target);
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
+        if (error) *error = QStringLiteral("영상 파일 열기 실패: ") + source;
+        return false;
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (!input.atEnd()) {
+        const QByteArray bytes = input.read(1024 * 1024);
+        if (bytes.isEmpty() || output.write(bytes) != bytes.size()) {
+            if (error) *error = QStringLiteral("영상 복사 실패: ") + target;
+            return false;
+        }
+        hash.addData(bytes);
+    }
+    if (!output.commit()) {
+        if (error) *error = QStringLiteral("영상 저장 실패: ") + output.errorString();
+        return false;
+    }
+    *sha256 = QString::fromLatin1(hash.result().toHex());
+    return true;
+}
+
 bool withDb(const QString &path, QString *error, const std::function<bool(QSqlDatabase &)> &body) {
     const QString name = QUuid::createUuid().toString(QUuid::WithoutBraces);
     bool ok = false;
@@ -647,6 +686,170 @@ bool InspectionMapWorkflow::exportModelDamageJson(const ProjectionBatch &batch,
     }
     if (exported) *exported = damages.size();
     return true;
+}
+
+bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &projectDb,
+        const QString &inspectionId, const QString &datasetId, const QString &path,
+        int *exported, QString *error) {
+    if (exported) *exported = 0;
+    if (projectDb.isEmpty() || inspectionId.isEmpty() || datasetId.isEmpty() || path.isEmpty()) {
+        if (error) *error = QStringLiteral("프로젝트, 데이터 세트와 출력 경로가 필요합니다.");
+        return false;
+    }
+    const QFileInfo outputInfo(path);
+    const QString imageFolder = outputInfo.completeBaseName() + QStringLiteral("_images");
+    const QDir outputDir = outputInfo.dir();
+    if (!outputDir.mkpath(imageFolder)) {
+        if (error) *error = QStringLiteral("영상 출력 폴더를 만들 수 없습니다.");
+        return false;
+    }
+    return withDb(projectDb, error, [&](QSqlDatabase &db) {
+        QSqlQuery registration(db);
+        registration.prepare(QStringLiteral("SELECT registration_id,model_root FROM registration_result "
+            "WHERE inspection_id=? AND dataset_id=? AND active=1 AND review_status='CONFIRMED' "
+            "ORDER BY confirmed_at DESC LIMIT 1"));
+        registration.addBindValue(inspectionId);
+        registration.addBindValue(datasetId);
+        if (!exec(registration, error)) return false;
+        if (!registration.next()) {
+            if (error) *error = QStringLiteral("확정된 모델 정합 결과가 없습니다.");
+            return false;
+        }
+        const QString registrationId = registration.value(0).toString();
+        const QString modelRoot = registration.value(1).toString();
+        registration.finish();
+        QSqlQuery included(db);
+        included.prepare(QStringLiteral("SELECT count(*) FROM image WHERE dataset_id=? AND include_state='INCLUDED'"));
+        included.addBindValue(datasetId);
+        if (!exec(included, error) || !included.next()) return false;
+        const int expectedImages = included.value(0).toInt();
+        included.finish();
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("SELECT i.image_id,COALESCE(NULLIF(i.display_name,''),i.source_identifier),"
+            "p.pose_json,v.storage_path,v.calibration_sha256 FROM image i "
+            "JOIN camera_pose p ON p.image_id=i.image_id AND p.pose_stage='MODEL_ALIGNED' "
+            "AND p.status='VALID' JOIN image_variant v ON v.image_id=i.image_id "
+            "AND v.variant_type='DEVICE_UNDISTORTED' AND v.status='VALID' AND v.is_active=1 "
+            "WHERE i.dataset_id=? AND i.include_state='INCLUDED' AND v.rowid=("
+            "SELECT v2.rowid FROM image_variant v2 WHERE v2.image_id=i.image_id "
+            "AND v2.variant_type='DEVICE_UNDISTORTED' AND v2.status='VALID' AND v2.is_active=1 "
+            "ORDER BY v2.rowid DESC LIMIT 1) ORDER BY i.capture_time,i.display_name,i.image_id"));
+        query.addBindValue(datasetId);
+        if (!exec(query, error)) return false;
+        QJsonArray images;
+        const QDir projectDir = QFileInfo(projectDb).dir();
+        while (query.next()) {
+            const QString imageId = query.value(0).toString();
+            const QString imageName = query.value(1).toString();
+            const QJsonObject pose = QJsonDocument::fromJson(query.value(2).toByteArray()).object();
+            const QJsonObject position = pose.value(QStringLiteral("position")).toObject();
+            const QJsonObject rotation = pose.value(QStringLiteral("orientation")).toObject();
+            if (pose.value(QStringLiteral("registration_id")).toString() != registrationId ||
+                !std::isfinite(position.value(QStringLiteral("x")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(position.value(QStringLiteral("y")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(position.value(QStringLiteral("z")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(rotation.value(QStringLiteral("w")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(rotation.value(QStringLiteral("x")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(rotation.value(QStringLiteral("y")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(rotation.value(QStringLiteral("z")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                (std::pow(rotation.value(QStringLiteral("w")).toDouble(), 2) +
+                 std::pow(rotation.value(QStringLiteral("x")).toDouble(), 2) +
+                 std::pow(rotation.value(QStringLiteral("y")).toDouble(), 2) +
+                 std::pow(rotation.value(QStringLiteral("z")).toDouble(), 2)) < 1e-12) {
+                if (error) *error = QStringLiteral("정합 결과와 카메라 자세가 일치하지 않습니다: ") + imageName;
+                return false;
+            }
+            const QString sourcePath = projectDir.filePath(query.value(3).toString());
+            QFile calibration(projectDir.filePath(QStringLiteral("source/calibration/") +
+                query.value(4).toString() + QStringLiteral(".json")));
+            if (!calibration.open(QIODevice::ReadOnly)) {
+                if (error) *error = QStringLiteral("보정 행렬 파일이 없습니다: ") + imageName;
+                return false;
+            }
+            const QJsonArray projection = QJsonDocument::fromJson(calibration.readAll()).object()
+                .value(QStringLiteral("P")).toArray();
+            if (projection.size() != 3 || projection[0].toArray().size() != 3 ||
+                projection[1].toArray().size() != 3 || projection[2].toArray().size() != 3 ||
+                !std::isfinite(projection[0].toArray()[0].toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(projection[1].toArray()[1].toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                projection[0].toArray()[0].toDouble() <= 0 ||
+                projection[1].toArray()[1].toDouble() <= 0 ||
+                !std::isfinite(projection[0].toArray()[2].toDouble(std::numeric_limits<double>::quiet_NaN())) ||
+                !std::isfinite(projection[1].toArray()[2].toDouble(std::numeric_limits<double>::quiet_NaN()))) {
+                if (error) *error = QStringLiteral("보정 행렬 P가 유효하지 않습니다: ") + imageName;
+                return false;
+            }
+            QImageReader reader(sourcePath);
+            reader.setAutoTransform(false);
+            const QSize size = reader.size();
+            const int transformation = int(reader.transformation());
+            if (!size.isValid() || transformation < 0 || transformation > 7) {
+                if (error) *error = QStringLiteral("보정 영상의 크기 또는 방향을 읽을 수 없습니다: ") + imageName;
+                return false;
+            }
+            const QString suffix = QFileInfo(sourcePath).suffix().toLower();
+            const QString safeName = QString::fromLatin1(QCryptographicHash::hash(
+                imageId.toUtf8(), QCryptographicHash::Sha256).toHex()) +
+                (suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix);
+            const QString relativePath = imageFolder + QLatin1Char('/') + safeName;
+            QString imageHash;
+            if (!copyImageWithHash(sourcePath, outputDir.filePath(relativePath), &imageHash, error))
+                return false;
+            images.append(QJsonObject{
+                {QStringLiteral("image_id"), imageId},
+                {QStringLiteral("image_name"), imageName},
+                {QStringLiteral("image_path"), relativePath},
+                {QStringLiteral("image_sha256"), imageHash},
+                {QStringLiteral("image_variant"), QStringLiteral("DEVICE_UNDISTORTED")},
+                {QStringLiteral("width_px"), size.width()},
+                {QStringLiteral("height_px"), size.height()},
+                {QStringLiteral("P"), projection},
+                {QStringLiteral("camera_center_model_m"), position},
+                {QStringLiteral("camera_to_model_quaternion_wxyz"), rotation},
+                {QStringLiteral("qt_image_transformation"), transformation},
+                {QStringLiteral("sensor_to_pose_normalized_xy"), imageTransformMatrix(transformation)}
+            });
+        }
+        if (images.isEmpty() || images.size() != expectedImages) {
+            if (error) *error = QStringLiteral("포함 영상 %1장 중 %2장만 정합 자세와 보정 영상이 있습니다. 내보내기를 중단했습니다.")
+                .arg(expectedImages).arg(images.size());
+            return false;
+        }
+        const QJsonObject document{
+            {QStringLiteral("schema"), QStringLiteral("inspectmap.camera_projection.v1")},
+            {QStringLiteral("generated_at_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+            {QStringLiteral("coordinate_system"), QJsonObject{
+                {QStringLiteral("frame"), QStringLiteral("MODEL")},
+                {QStringLiteral("unit"), QStringLiteral("m")},
+                {QStringLiteral("axes"), QJsonArray{QStringLiteral("x"), QStringLiteral("y"), QStringLiteral("z")}},
+                {QStringLiteral("up_axis"), QStringLiteral("+z")}}},
+            {QStringLiteral("model"), QJsonObject{
+                {QStringLiteral("source_root"), modelRoot},
+                {QStringLiteral("source_unit"), QStringLiteral("mm")},
+                {QStringLiteral("source_to_model_scale"), 0.001}}},
+            {QStringLiteral("source"), QJsonObject{
+                {QStringLiteral("inspection_id"), inspectionId},
+                {QStringLiteral("dataset_id"), datasetId},
+                {QStringLiteral("registration_id"), registrationId},
+                {QStringLiteral("pose_stage"), QStringLiteral("MODEL_ALIGNED")}}},
+            {QStringLiteral("camera_axes"), QJsonObject{
+                {QStringLiteral("forward"), QStringLiteral("+x")},
+                {QStringLiteral("left"), QStringLiteral("+y")},
+                {QStringLiteral("up"), QStringLiteral("+z")}}},
+            {QStringLiteral("pixel_convention"), QStringLiteral("unrotated sensor pixels; origin top-left; x right; y down")},
+            {QStringLiteral("image_count"), images.size()},
+            {QStringLiteral("images"), images}
+        };
+        QSaveFile output(path);
+        const QByteArray payload = QJsonDocument(document).toJson(QJsonDocument::Indented);
+        if (!output.open(QIODevice::WriteOnly) || output.write(payload) != payload.size() ||
+            !output.commit()) {
+            if (error) *error = QStringLiteral("카메라 정보 저장 실패: ") + output.errorString();
+            return false;
+        }
+        if (exported) *exported = images.size();
+        return true;
+    });
 }
 
 bool InspectionMapWorkflow::review(const QString &projectDb, const QString &runId,

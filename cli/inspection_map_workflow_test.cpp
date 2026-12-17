@@ -124,6 +124,30 @@ int main(int argc, char *argv[]) {
         }
         QSqlDatabase::removeDatabase(connection);
     }
+    const QString cameraExport = QDir(temp.path()).filePath(QStringLiteral("camera_projection.json"));
+    int cameraCount = 0;
+    QString cameraError;
+    if (!InspectionMapWorkflow::exportCameraProjectionPackage(sourceDb, inspectionId, datasetId,
+            cameraExport, &cameraCount, &cameraError)) {
+        qCritical().noquote() << cameraError;
+        return 48;
+    }
+    QFile cameraFile(cameraExport);
+    if (!cameraFile.open(QIODevice::ReadOnly)) return 49;
+    const auto cameraDocument = QJsonDocument::fromJson(cameraFile.readAll()).object();
+    const auto images = cameraDocument.value(QStringLiteral("images")).toArray();
+    if (cameraDocument.value(QStringLiteral("schema")).toString() !=
+            QStringLiteral("inspectmap.camera_projection.v1") || images.size() != cameraCount ||
+        images.size() != 24) return 50;
+    for (const auto &value : images) {
+        const auto image = value.toObject();
+        const auto size = QFileInfo(QDir(temp.path()).filePath(image.value(QStringLiteral("image_path")).toString()));
+        if (!size.exists() || size.size() < 1000 ||
+            image.value(QStringLiteral("P")).toArray().size() != 3 ||
+            image.value(QStringLiteral("sensor_to_pose_normalized_xy")).toArray().size() != 2 ||
+            image.value(QStringLiteral("camera_center_model_m")).toObject().isEmpty() ||
+            image.value(QStringLiteral("image_sha256")).toString().size() != 64) return 51;
+    }
     InspectionMapEngine engine;
     QString error;
     if (!engine.load(modelRoot, &error)) { qCritical().noquote() << error; return 8; }

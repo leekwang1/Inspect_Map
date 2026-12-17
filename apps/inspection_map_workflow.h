@@ -51,4 +51,7 @@ public:
     static bool exportModelDamageJson(const ProjectionBatch &batch, const QString &inspectionId,
                                       const QString &datasetId, const QString &path,
                                       int *exported, QString *error);
+    static bool exportCameraProjectionPackage(const QString &projectDb, const QString &inspectionId,
+                                              const QString &datasetId, const QString &path,
+                                              int *exported, QString *error);
 };
