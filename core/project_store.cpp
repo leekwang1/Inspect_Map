@@ -1,4 +1,6 @@
 #include "project_store.h"
+#include "camera_pose_opk.h"
+#include "conversion_core.h"
 
 #include <QDateTime>
 #include <QDate>
@@ -112,6 +114,7 @@ bool ProjectStore::create(const QString &directory, const QString &name, const P
                 QStringLiteral("CREATE TABLE facility (facility_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES project(project_id), name TEXT NOT NULL, facility_type TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', management_code TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '')"),
                 QStringLiteral("CREATE TABLE inspection (inspection_id TEXT PRIMARY KEY, facility_id TEXT NOT NULL REFERENCES facility(facility_id), name TEXT NOT NULL, inspection_type TEXT NOT NULL DEFAULT '', started_at TEXT, ended_at TEXT, organization TEXT NOT NULL DEFAULT '', inspector TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'DRAFT')"),
                 QStringLiteral("CREATE TABLE facility_input (facility_id TEXT PRIMARY KEY REFERENCES facility(facility_id), model_root TEXT NOT NULL)"),
+                QStringLiteral("CREATE TABLE facility_model_frame (facility_id TEXT PRIMARY KEY REFERENCES facility(facility_id), epsg INTEGER CHECK(epsg > 0), x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0, z REAL NOT NULL DEFAULT 0, omega_deg REAL NOT NULL DEFAULT 0, phi_deg REAL NOT NULL DEFAULT 0, kappa_deg REAL NOT NULL DEFAULT 0)"),
                 QStringLiteral("CREATE TABLE inspection_input (inspection_id TEXT PRIMARY KEY REFERENCES inspection(inspection_id), cloud_path TEXT NOT NULL)"),
                 QStringLiteral("CREATE TABLE pipeline_setting (module_id TEXT PRIMARY KEY, execution_mode TEXT NOT NULL CHECK(execution_mode IN ('AUTO','REVIEW','MANUAL','SKIP')))"),
                 QStringLiteral("CREATE TABLE module_run (run_id TEXT PRIMARY KEY, inspection_id TEXT REFERENCES inspection(inspection_id), module_id TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, error_message TEXT NOT NULL DEFAULT '')"),
@@ -145,6 +148,11 @@ bool ProjectStore::create(const QString &directory, const QString &name, const P
                     query.addBindValue(setup.facilityName.trimmed());
                     ok = query.exec();
                 }
+                if (ok && !setup.facilityName.trimmed().isEmpty()) {
+                    query.prepare(QStringLiteral("INSERT INTO facility_model_frame(facility_id) VALUES(?)"));
+                    query.addBindValue(facilityId);
+                    ok = query.exec();
+                }
                 if (ok && !setup.inspectionName.trimmed().isEmpty()) {
                     query.prepare(QStringLiteral("INSERT INTO inspection(inspection_id,facility_id,name) VALUES(?,?,?)"));
                     query.addBindValue(inspectionId);
@@ -168,10 +176,10 @@ bool ProjectStore::create(const QString &directory, const QString &name, const P
             }
             if (ok) {
                 QSqlQuery query(db);
-                query.prepare(QStringLiteral("INSERT INTO schema_version VALUES(4,?,?,?)"));
+                query.prepare(QStringLiteral("INSERT INTO schema_version VALUES(5,?,?,?)"));
                 query.addBindValue(now);
                 query.addBindValue(QStringLiteral("0.1.0"));
-                query.addBindValue(QStringLiteral("bootstrap-v4"));
+                query.addBindValue(QStringLiteral("bootstrap-v5"));
                 ok = query.exec();
                 if (!ok && error) *error = query.lastError().text();
             }
@@ -260,6 +268,57 @@ bool ProjectStore::facilityModelPath(const QString &path, const QString &facilit
     });
 }
 
+bool ProjectStore::modelMapFrame(const QString &path, const QString &facilityId, ModelMapFrame *frame, QString *error) {
+    if (!frame || facilityId.isEmpty()) {
+        if (error) *error = QStringLiteral("Facility is required.");
+        return false;
+    }
+    *frame = {};
+    return withDatabase(path, true, error, [&](QSqlDatabase &db) {
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("SELECT epsg,x,y,z,omega_deg,phi_deg,kappa_deg "
+            "FROM facility_model_frame WHERE facility_id=?"));
+        query.addBindValue(facilityId);
+        if (!query.exec()) { if (error) *error = query.lastError().text(); return false; }
+        if (!query.next()) return true;
+        frame->epsg = query.value(0).toInt();
+        frame->x = query.value(1).toDouble();
+        frame->y = query.value(2).toDouble();
+        frame->z = query.value(3).toDouble();
+        frame->omega = query.value(4).toDouble();
+        frame->phi = query.value(5).toDouble();
+        frame->kappa = query.value(6).toDouble();
+        return true;
+    });
+}
+
+bool ProjectStore::setModelMapFrame(const QString &path, const QString &facilityId, const ModelMapFrame &frame, QString *error) {
+    if (facilityId.isEmpty() || frame.epsg < 0 ||
+        !std::isfinite(frame.x) || !std::isfinite(frame.y) || !std::isfinite(frame.z) ||
+        !std::isfinite(frame.omega) || !std::isfinite(frame.phi) || !std::isfinite(frame.kappa)) {
+        if (error) *error = QStringLiteral("Invalid model map frame.");
+        return false;
+    }
+    return withDatabase(path, false, error, [&](QSqlDatabase &db) {
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("INSERT INTO facility_model_frame "
+            "(facility_id,epsg,x,y,z,omega_deg,phi_deg,kappa_deg) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(facility_id) DO UPDATE SET epsg=excluded.epsg,x=excluded.x,y=excluded.y,"
+            "z=excluded.z,omega_deg=excluded.omega_deg,phi_deg=excluded.phi_deg,kappa_deg=excluded.kappa_deg"));
+        query.addBindValue(facilityId);
+        query.addBindValue(frame.epsg == 0 ? QVariant() : QVariant(frame.epsg));
+        query.addBindValue(frame.x);
+        query.addBindValue(frame.y);
+        query.addBindValue(frame.z);
+        query.addBindValue(frame.omega);
+        query.addBindValue(frame.phi);
+        query.addBindValue(frame.kappa);
+        if (query.exec()) return true;
+        if (error) *error = query.lastError().text();
+        return false;
+    });
+}
+
 bool ProjectStore::inspectionCloudPath(const QString &path, const QString &inspectionId, QString *cloudPath, QString *error) {
     if (!cloudPath) return false;
     cloudPath->clear();
@@ -333,6 +392,7 @@ bool ProjectStore::addFacility(const QString &path, const FacilityInfo &facility
             if (error) *error = project.lastError().text();
             return false;
         }
+        if (!db.transaction()) { if (error) *error = db.lastError().text(); return false; }
         QSqlQuery query(db);
         const QString newId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         query.prepare(QStringLiteral("INSERT INTO facility(facility_id,project_id,name,facility_type,address,management_code,description) VALUES(?,?,?,?,?,?,?)"));
@@ -343,8 +403,13 @@ bool ProjectStore::addFacility(const QString &path, const FacilityInfo &facility
         query.addBindValue(requiredText(facility.address.trimmed()));
         query.addBindValue(requiredText(facility.managementCode.trimmed()));
         query.addBindValue(requiredText(facility.description.trimmed()));
-        if (query.exec()) { if (createdId) *createdId = newId; return true; }
-        if (error) *error = query.lastError().text();
+        if (query.exec()) {
+            query.prepare(QStringLiteral("INSERT INTO facility_model_frame(facility_id) VALUES(?)"));
+            query.addBindValue(newId);
+            if (query.exec() && db.commit()) { if (createdId) *createdId = newId; return true; }
+        }
+        if (error) *error = query.lastError().isValid() ? query.lastError().text() : db.lastError().text();
+        db.rollback();
         return false;
     });
 }
@@ -438,8 +503,23 @@ bool ProjectStore::ensureManagerSchema(const QString &path, QString *error) {
         return true;
     });
     if (!checked) return false;
-    if (version == 4) return true;
-    if (error) *error = version > 4 ? QStringLiteral("Project database is newer than this application.") :
+    if (version == 5) return true;
+    if (version == 4) return withDatabase(path, false, error, [&](QSqlDatabase &db) {
+        if (!db.transaction()) { if (error) *error = db.lastError().text(); return false; }
+        const bool ok = execute(db, QStringLiteral("CREATE TABLE facility_model_frame ("
+            "facility_id TEXT PRIMARY KEY REFERENCES facility(facility_id), "
+            "epsg INTEGER CHECK(epsg > 0), x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0, "
+            "z REAL NOT NULL DEFAULT 0, omega_deg REAL NOT NULL DEFAULT 0, "
+            "phi_deg REAL NOT NULL DEFAULT 0, kappa_deg REAL NOT NULL DEFAULT 0)"), error) &&
+            execute(db, QStringLiteral("INSERT INTO facility_model_frame(facility_id) SELECT facility_id FROM facility"), error) &&
+            execute(db, QStringLiteral("INSERT INTO schema_version(version,applied_at,app_version,checksum) "
+                "VALUES(5,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'0.1.0','model-map-frame-v5')"), error);
+        if (ok && db.commit()) return true;
+        db.rollback();
+        if (ok && error) *error = db.lastError().text();
+        return false;
+    });
+    if (error) *error = version > 5 ? QStringLiteral("Project database is newer than this application.") :
         QStringLiteral("Unsupported project database version. Create a new project.");
     return false;
 }
@@ -602,6 +682,7 @@ bool ProjectStore::confirmRegistration(const QString &path, const QString &regis
         if (error) *error = QStringLiteral("Registration ID is required.");
         return false;
     }
+    if (!ConversionCore::ensureSchema(path, error)) return false;
     return withDatabase(path, false, error, [&](QSqlDatabase &db) {
         if (!db.transaction()) { if (error) *error = db.lastError().text(); return false; }
         auto fail = [&](const QString &message) {
@@ -661,42 +742,39 @@ bool ProjectStore::confirmRegistration(const QString &path, const QString &regis
         if (transformPoses) {
             if (datasetId.isEmpty()) return fail(QStringLiteral("Camera data set is missing."));
             QSqlQuery initial(db);
-            initial.prepare(QStringLiteral("SELECT p.image_id,p.pose_json FROM camera_pose p "
+            initial.prepare(QStringLiteral("SELECT p.image_id,p.x_m,p.y_m,p.z_m,"
+                "p.omega_deg,p.phi_deg,p.kappa_deg FROM camera_pose p "
                 "JOIN image i ON i.image_id=p.image_id WHERE i.dataset_id=? AND p.pose_stage='INITIAL'"));
             initial.addBindValue(datasetId);
             if (!initial.exec()) return fail(initial.lastError().text());
             while (initial.next()) {
-                QJsonObject pose = QJsonDocument::fromJson(initial.value(1).toString().toUtf8()).object();
-                const auto position = pose.value(QStringLiteral("position")).toObject();
-                const auto orientation = pose.value(QStringLiteral("orientation")).toObject();
-                if (position.isEmpty() || orientation.isEmpty())
+                const CameraPoseOpk sourcePose{initial.value(1).toDouble(), initial.value(2).toDouble(),
+                    initial.value(3).toDouble(), initial.value(4).toDouble(),
+                    initial.value(5).toDouble(), initial.value(6).toDouble(),
+                    !initial.value(1).isNull() && !initial.value(2).isNull() && !initial.value(3).isNull() &&
+                    !initial.value(4).isNull() && !initial.value(5).isNull() && !initial.value(6).isNull()};
+                if (!sourcePose.valid)
                     return fail(QStringLiteral("Invalid initial camera pose."));
-                const double x = position.value(QStringLiteral("x")).toDouble();
-                const double y = position.value(QStringLiteral("y")).toDouble();
-                const double z = position.value(QStringLiteral("z")).toDouble();
-                const QQuaternion original(float(orientation.value(QStringLiteral("w")).toDouble()),
-                    float(orientation.value(QStringLiteral("x")).toDouble()),
-                    float(orientation.value(QStringLiteral("y")).toDouble()),
-                    float(orientation.value(QStringLiteral("z")).toDouble()));
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || original.isNull())
-                    return fail(QStringLiteral("Invalid initial camera pose."));
-                const QQuaternion turned = (frameRotation * original.normalized()).normalized();
-                pose.insert(QStringLiteral("position"), QJsonObject{
-                    {QStringLiteral("x"), matrix[0][0] * x + matrix[0][1] * y + matrix[0][2] * z + matrix[0][3]},
-                    {QStringLiteral("y"), matrix[1][0] * x + matrix[1][1] * y + matrix[1][2] * z + matrix[1][3]},
-                    {QStringLiteral("z"), matrix[2][0] * x + matrix[2][1] * y + matrix[2][2] * z + matrix[2][3]}});
-                pose.insert(QStringLiteral("orientation"), QJsonObject{
-                    {QStringLiteral("w"), turned.scalar()}, {QStringLiteral("x"), turned.x()},
-                    {QStringLiteral("y"), turned.y()}, {QStringLiteral("z"), turned.z()}});
-                pose.insert(QStringLiteral("registration_id"), registrationId);
+                const QQuaternion turned = (frameRotation * opkQuaternion(sourcePose)).normalized();
+                const double mx = matrix[0][0] * sourcePose.x + matrix[0][1] * sourcePose.y + matrix[0][2] * sourcePose.z + matrix[0][3];
+                const double my = matrix[1][0] * sourcePose.x + matrix[1][1] * sourcePose.y + matrix[1][2] * sourcePose.z + matrix[1][3];
+                const double mz = matrix[2][0] * sourcePose.x + matrix[2][1] * sourcePose.y + matrix[2][2] * sourcePose.z + matrix[2][3];
+                const auto aligned = cameraPoseFromQuaternion(mx, my, mz, turned);
                 QSqlQuery upsert(db);
-                upsert.prepare(QStringLiteral("INSERT INTO camera_pose VALUES(?,?,?,?,?,?) "
-                    "ON CONFLICT(image_id,pose_stage) DO UPDATE SET pose_json=excluded.pose_json, "
-                    "source_kind=excluded.source_kind,status=excluded.status"));
+                upsert.prepare(QStringLiteral("INSERT INTO camera_pose "
+                    "(camera_pose_id,image_id,pose_stage,x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg,"
+                    "registration_id,source_kind,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(image_id,pose_stage) DO UPDATE SET "
+                    "source_kind=excluded.source_kind,status=excluded.status,x_m=excluded.x_m,"
+                    "y_m=excluded.y_m,z_m=excluded.z_m,omega_deg=excluded.omega_deg,"
+                    "phi_deg=excluded.phi_deg,kappa_deg=excluded.kappa_deg,"
+                    "registration_id=excluded.registration_id"));
                 upsert.addBindValue(QUuid::createUuid().toString(QUuid::WithoutBraces));
                 upsert.addBindValue(initial.value(0));
                 upsert.addBindValue(QStringLiteral("MODEL_ALIGNED"));
-                upsert.addBindValue(QString::fromUtf8(QJsonDocument(pose).toJson(QJsonDocument::Compact)));
+                for (double v : {aligned.x, aligned.y, aligned.z, aligned.omega, aligned.phi, aligned.kappa})
+                    upsert.addBindValue(v);
+                upsert.addBindValue(registrationId);
                 upsert.addBindValue(QStringLiteral("REGISTRATION"));
                 upsert.addBindValue(QStringLiteral("VALID"));
                 if (!upsert.exec()) return fail(upsert.lastError().text());

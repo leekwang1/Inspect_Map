@@ -1,4 +1,5 @@
 #include "inspection_map_engine.h"
+#include "../core/camera_pose_opk.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -182,6 +183,7 @@ UnrollSheet generatedSeriesSheet(const QString &series, const QString &side,
     sheet.id = series + QLatin1Char('|') + side;
     sheet.series = series;
     sheet.side = side;
+    sheet.modelOriented = true;
     double offset = 0;
     for (const auto &direction : directions) {
         auto &faces = facesByDirection[direction];
@@ -257,6 +259,41 @@ UnrollSheet generatedSeriesSheet(const QString &series, const QString &side,
         offset += high-low;
     }
     sheet.parts.sort();
+    for (const auto &direction : directions) {
+        double facing = 0;
+        for (const auto &face : sheet.faces) {
+            if (face.direction != direction) continue;
+            for (const auto &triangle : face.triangles) {
+                const QVector3D sourceEdges[]{triangle.source.b-triangle.source.a,
+                                              triangle.source.c-triangle.source.a};
+                const QPointF mappedEdges[]{triangle.b-triangle.a, triangle.c-triangle.a};
+                const double determinant = mappedEdges[0].x()*mappedEdges[1].y() -
+                                           mappedEdges[1].x()*mappedEdges[0].y();
+                if (std::abs(determinant) < 1e-8) continue;
+                const QVector3D tangent = (sourceEdges[0]*float(mappedEdges[1].y()) -
+                                           sourceEdges[1]*float(mappedEdges[0].y())) / float(determinant);
+                const QVector3D normal = QVector3D::crossProduct(sourceEdges[0], sourceEdges[1]);
+                const QVector3D right = QVector3D::crossProduct(-normal, QVector3D(0, 0, 1));
+                if (right.lengthSquared() > 1e-8f && tangent.lengthSquared() > 1e-8f)
+                    facing += QVector3D::dotProduct(right.normalized(), tangent.normalized());
+                break;
+            }
+        }
+        if (facing >= -0.01) continue;
+        double low = std::numeric_limits<double>::infinity(), high = -low;
+        for (const auto &face : sheet.faces) if (face.direction == direction)
+            for (const auto &point : face.outline) {
+                low = std::min(low, point.x()); high = std::max(high, point.x());
+            }
+        if (!(low < high)) continue;
+        auto flip = [low, high](QPointF &point) { point.setX(low+high-point.x()); };
+        for (auto &face : sheet.faces) if (face.direction == direction) {
+            for (auto &point : face.outline) flip(point);
+            for (auto &triangle : face.triangles) {
+                flip(triangle.a); flip(triangle.b); flip(triangle.c);
+            }
+        }
+    }
     return sheet;
 }
 
@@ -533,6 +570,7 @@ void InspectionMapEngine::orientToCameras(const QHash<QString, QVector3D> &drawi
 
     unrollSheets_ = baseUnrollSheets_;
     for (auto &sheet : unrollSheets_) {
+        if (sheet.modelOriented) continue;
         QHash<QString, double> facing;
         for (const auto &face : sheet.faces) {
             if (!faceCameras.contains(face.faceId)) continue;
@@ -648,6 +686,12 @@ QPointF InspectionMapEngine::drawingPoint(const MapDrawing &drawing, const QVect
 
 QVector3D InspectionMapEngine::cameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
                                          const QQuaternion &orientation, int imageTransformation) {
+    const auto pose = cameraPoseFromQuaternion(0, 0, 0, orientation);
+    return cameraRayOpk(pixel, fx, fy, cx, cy, pose.omega, pose.phi, pose.kappa, imageTransformation);
+}
+
+QVector3D InspectionMapEngine::cameraRayOpk(const QVector3D &pixel, double fx, double fy, double cx, double cy,
+                                             double omega, double phi, double kappa, int imageTransformation) {
     const float right = float((pixel.x() - cx) / fx);
     const float down = float((pixel.y() - cy) / fy);
     float orientedRight = right, orientedDown = down;
@@ -664,5 +708,8 @@ QVector3D InspectionMapEngine::cameraRay(const QVector3D &pixel, double fx, doub
     }
     // Camera poses use forward-left-up axes: image right points toward local -Y.
     const QVector3D local(1, -orientedRight, -orientedDown);
-    return orientation.rotatedVector(local).normalized();
+    const auto r = opkRotationMatrix(omega, phi, kappa);
+    return QVector3D(r(0,0)*local.x() + r(0,1)*local.y() + r(0,2)*local.z(),
+                     r(1,0)*local.x() + r(1,1)*local.y() + r(1,2)*local.z(),
+                     r(2,0)*local.x() + r(2,1)*local.y() + r(2,2)*local.z()).normalized();
 }

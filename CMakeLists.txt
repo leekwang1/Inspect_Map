@@ -154,7 +154,9 @@ add_test(NAME inspection_map_engine COMMAND InspectionMapEngineTest
     "${CMAKE_SOURCE_DIR}/Test/Data/model")
 
 add_executable(InspectionMapWorkflowTest cli/inspection_map_workflow_test.cpp)
-target_link_libraries(InspectionMapWorkflowTest PRIVATE InspectionMapEngine)
+target_link_libraries(InspectionMapWorkflowTest PRIVATE InspectionMapEngine InspectCore)
+add_custom_command(TARGET InspectionMapWorkflowTest POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    $<TARGET_FILE:OpenCVWorld> $<TARGET_FILE_DIR:InspectionMapWorkflowTest>)
 deploy_qt_runtime(InspectionMapWorkflowTest)
 add_test(NAME inspection_map_workflow COMMAND InspectionMapWorkflowTest
     "${CMAKE_SOURCE_DIR}/Test/Project/project.sqlite" "${CMAKE_SOURCE_DIR}/Test/Data/model")

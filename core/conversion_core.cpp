@@ -1,5 +1,6 @@
 #include "conversion_core.h"
 #include "input_adapters.h"
+#include "camera_pose_opk.h"
 
 #include <QCryptographicHash>
 #include <QCollator>
@@ -97,13 +98,58 @@ bool ConversionCore::ensureSchema(const QString &projectDb, QString *error) {
                     QStringLiteral("CREATE TABLE IF NOT EXISTS dataset (dataset_id TEXT PRIMARY KEY, inspection_id TEXT REFERENCES inspection(inspection_id), name TEXT NOT NULL, source_type TEXT NOT NULL, source_root_uri TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(inspection_id,source_root_uri))"),
                     QStringLiteral("CREATE TABLE IF NOT EXISTS image (image_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES dataset(dataset_id), source_identifier TEXT NOT NULL, flight_source_id TEXT, raw_path TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, include_state TEXT NOT NULL, display_name TEXT, capture_time INTEGER, UNIQUE(dataset_id,source_identifier))"),
                     QStringLiteral("CREATE TABLE IF NOT EXISTS image_variant (image_variant_id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image(image_id), variant_type TEXT NOT NULL, storage_path TEXT NOT NULL, calibration_sha256 TEXT, width INTEGER NOT NULL, height INTEGER NOT NULL, orientation_policy TEXT NOT NULL, status TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 0, UNIQUE(image_id,variant_type,calibration_sha256))"),
-                    QStringLiteral("CREATE TABLE IF NOT EXISTS camera_pose (camera_pose_id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image(image_id), pose_stage TEXT NOT NULL, pose_json TEXT NOT NULL, source_kind TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(image_id,pose_stage))"),
+                    QStringLiteral("CREATE TABLE IF NOT EXISTS camera_pose (camera_pose_id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image(image_id), pose_stage TEXT NOT NULL, x_m REAL, y_m REAL, z_m REAL, omega_deg REAL, phi_deg REAL, kappa_deg REAL, registration_id TEXT, source_kind TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(image_id,pose_stage))"),
                     QStringLiteral("CREATE TABLE IF NOT EXISTS point_cloud (point_cloud_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES dataset(dataset_id), source_path TEXT NOT NULL, source_scope TEXT NOT NULL, storage_kind TEXT NOT NULL, status TEXT NOT NULL)"),
                     QStringLiteral("CREATE INDEX IF NOT EXISTS idx_image_dataset ON image(dataset_id)"),
                     QStringLiteral("CREATE INDEX IF NOT EXISTS idx_variant_image ON image_variant(image_id,variant_type)")
                 };
                 ok = true;
                 for (const auto &statement : statements) if (!execute(db, statement, error)) { ok = false; break; }
+                if (ok) {
+                    QSqlQuery columns(db);
+                    ok = columns.exec(QStringLiteral("PRAGMA table_info(camera_pose)"));
+                    QSet<QString> present;
+                    while (ok && columns.next()) present.insert(columns.value(1).toString());
+                    if (!ok && error) *error = columns.lastError().text();
+                    if (ok && present.contains(QStringLiteral("pose_json"))) {
+                        ok = execute(db, QStringLiteral("CREATE TABLE camera_pose_new ("
+                            "camera_pose_id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image(image_id), "
+                            "pose_stage TEXT NOT NULL, x_m REAL, y_m REAL, z_m REAL, omega_deg REAL, "
+                            "phi_deg REAL, kappa_deg REAL, registration_id TEXT, source_kind TEXT NOT NULL, "
+                            "status TEXT NOT NULL, UNIQUE(image_id,pose_stage))"), error);
+                        QSqlQuery old(db);
+                        if (ok) {
+                            ok = old.exec(QStringLiteral("SELECT camera_pose_id,image_id,pose_stage,pose_json,"
+                                "source_kind,status FROM camera_pose"));
+                            if (!ok && error) *error = old.lastError().text();
+                        }
+                        while (ok && old.next()) {
+                            const auto json = QJsonDocument::fromJson(old.value(3).toByteArray()).object();
+                            const auto pose = cameraPoseFromJson(json);
+                            const auto position = json.value(QStringLiteral("position")).toObject();
+                            QSqlQuery insert(db);
+                            insert.prepare(QStringLiteral("INSERT INTO camera_pose_new "
+                                "(camera_pose_id,image_id,pose_stage,x_m,y_m,z_m,omega_deg,phi_deg,"
+                                "kappa_deg,registration_id,source_kind,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"));
+                            for (int i : {0, 1, 2}) insert.addBindValue(old.value(i));
+                            for (const auto &axis : {"x", "y", "z"}) {
+                                const double value = position.value(QString::fromLatin1(axis)).toDouble(qQNaN());
+                                insert.addBindValue(std::isfinite(value) ? QVariant(value) : QVariant());
+                            }
+                            for (double value : {pose.omega, pose.phi, pose.kappa})
+                                insert.addBindValue(pose.valid ? QVariant(value) : QVariant());
+                            const QString registrationId = json.value(QStringLiteral("registration_id")).toString();
+                            insert.addBindValue(registrationId.isEmpty() ? QVariant() : QVariant(registrationId));
+                            insert.addBindValue(old.value(4));
+                            insert.addBindValue(old.value(5));
+                            ok = insert.exec();
+                            if (!ok && error) *error = insert.lastError().text();
+                        }
+                        old.finish();
+                        if (ok) ok = execute(db, QStringLiteral("DROP TABLE camera_pose"), error) &&
+                            execute(db, QStringLiteral("ALTER TABLE camera_pose_new RENAME TO camera_pose"), error);
+                    }
+                }
                 if (ok) ok = db.commit(); else db.rollback();
             } else if (error) *error = db.lastError().text();
             db.close();
@@ -177,9 +223,21 @@ bool ConversionCore::importDataset(const QString &projectDb, const QString &insp
                     if (!ok) { if (error) *error = variant.lastError().text(); break; }
                     if (!source.poseJson.isEmpty() && source.poseJson != QStringLiteral("{}")) {
                         QSqlQuery pose(db);
-                        pose.prepare(QStringLiteral("INSERT INTO camera_pose VALUES(?,?,?,?,?,?)"));
-                        for (const auto &value : {newId(), imageId, QStringLiteral("INITIAL"), source.poseJson,
-                                                  QStringLiteral("SNAPSHOT_JSON"), QStringLiteral("REVIEW")}) pose.addBindValue(value);
+                        pose.prepare(QStringLiteral("INSERT INTO camera_pose "
+                            "(camera_pose_id,image_id,pose_stage,x_m,y_m,z_m,omega_deg,phi_deg,"
+                            "kappa_deg,source_kind,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)"));
+                        for (const auto &value : {newId(), imageId, QStringLiteral("INITIAL")}) pose.addBindValue(value);
+                        const auto json = QJsonDocument::fromJson(source.poseJson.toUtf8()).object();
+                        const auto values = cameraPoseFromJson(QJsonDocument::fromJson(source.poseJson.toUtf8()).object());
+                        const auto position = json.value(QStringLiteral("position")).toObject();
+                        for (const auto &axis : {"x", "y", "z"}) {
+                            const double value = position.value(QString::fromLatin1(axis)).toDouble(qQNaN());
+                            pose.addBindValue(std::isfinite(value) ? QVariant(value) : QVariant());
+                        }
+                        for (double v : {values.omega, values.phi, values.kappa})
+                            pose.addBindValue(values.valid ? QVariant(v) : QVariant());
+                        pose.addBindValue(QStringLiteral("SNAPSHOT_JSON"));
+                        pose.addBindValue(QStringLiteral("REVIEW"));
                         ok = pose.exec();
                         if (!ok && error) *error = pose.lastError().text();
                     }
@@ -216,15 +274,27 @@ bool ConversionCore::images(const QString &projectDb, const QString &datasetId,
             query.prepare(QStringLiteral("SELECT i.image_id,i.source_identifier,i.raw_path,i.width,i.height,"
                 "EXISTS(SELECT 1 FROM camera_pose p WHERE p.image_id=i.image_id),"
                 "COALESCE((SELECT v.storage_path FROM image_variant v WHERE v.image_id=i.image_id AND v.variant_type='DEVICE_UNDISTORTED' AND v.status='VALID' ORDER BY v.rowid DESC LIMIT 1),'') "
-                ",COALESCE((SELECT p.pose_json FROM camera_pose p WHERE p.image_id=i.image_id AND p.pose_stage='INITIAL' LIMIT 1),'') "
-                ",COALESCE(i.display_name,''),COALESCE(i.capture_time,0) "
-                "FROM image i WHERE i.dataset_id=? ORDER BY i.flight_source_id,i.capture_time,i.display_name"));
+                ",p.x_m,p.y_m,p.z_m,p.omega_deg,p.phi_deg,p.kappa_deg,"
+                "COALESCE(i.display_name,''),COALESCE(i.capture_time,0) "
+                "FROM image i LEFT JOIN camera_pose p ON p.image_id=i.image_id AND p.pose_stage='INITIAL' "
+                "WHERE i.dataset_id=? ORDER BY i.flight_source_id,i.capture_time,i.display_name"));
             query.addBindValue(datasetId);
             ok = query.exec();
             if (!ok && error) *error = query.lastError().text();
-            while (ok && query.next()) items->append({query.value(0).toString(), query.value(1).toString(),
-                query.value(2).toString(), query.value(6).toString(), query.value(3).toInt(), query.value(4).toInt(),
-                query.value(5).toBool(), query.value(7).toString(), query.value(8).toString(), query.value(9).toLongLong()});
+            while (ok && query.next()) {
+                ImportedImage image;
+                image.id = query.value(0).toString(); image.sourceId = query.value(1).toString();
+                image.rawPath = query.value(2).toString(); image.correctedPath = query.value(6).toString();
+                image.width = query.value(3).toInt(); image.height = query.value(4).toInt();
+                image.hasPose = query.value(5).toBool();
+                image.pose = {query.value(7).toDouble(), query.value(8).toDouble(), query.value(9).toDouble(),
+                    query.value(10).toDouble(), query.value(11).toDouble(), query.value(12).toDouble(),
+                    !query.value(7).isNull() && !query.value(8).isNull() && !query.value(9).isNull() &&
+                    !query.value(10).isNull() && !query.value(11).isNull() && !query.value(12).isNull()};
+                image.displayName = query.value(13).toString();
+                image.captureTime = query.value(14).toLongLong();
+                items->append(image);
+            }
             db.close();
         }
     }

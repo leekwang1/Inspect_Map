@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QString>
+#include "camera_pose_opk.h"
 
 struct SourceImage {
     QString sourceId;
@@ -34,7 +35,7 @@ struct ImportedImage {
     int width = 0;
     int height = 0;
     bool hasPose = false;
-    QString poseJson;
+    CameraPoseOpk pose;
     QString displayName;
     qint64 captureTime = 0;
 };

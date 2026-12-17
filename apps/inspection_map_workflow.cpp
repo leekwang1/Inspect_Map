@@ -1,4 +1,5 @@
 #include "inspection_map_workflow.h"
+#include "../core/camera_pose_opk.h"
 
 #include <QDateTime>
 #include <QCryptographicHash>
@@ -115,7 +116,7 @@ QVector<QVector<QVector3D>> readPaths(const QByteArray &text) {
 struct Camera {
     bool valid = false;
     QVector3D origin;
-    QQuaternion orientation;
+    CameraPoseOpk pose;
     double fx = 0, fy = 0, cx = 0, cy = 0;
     int imageTransformation = 0;
     QString reason;
@@ -125,25 +126,23 @@ Camera camera(QSqlDatabase &db, const QString &projectDb, const QString &imageId
               const QString &registrationId) {
     Camera result;
     QSqlQuery pose(db);
-    pose.prepare(QStringLiteral("SELECT pose_json FROM camera_pose WHERE image_id=? "
+    pose.prepare(QStringLiteral("SELECT x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg,registration_id "
+        "FROM camera_pose WHERE image_id=? "
         "AND pose_stage='MODEL_ALIGNED' AND status='VALID'"));
     pose.addBindValue(imageId);
     if (!pose.exec() || !pose.next()) {
         result.reason = QStringLiteral("모델 좌표계의 카메라 pose 없음"); return result;
     }
-    const auto poseObject = QJsonDocument::fromJson(pose.value(0).toByteArray()).object();
-    if (poseObject.value(QStringLiteral("registration_id")).toString() != registrationId) {
+    if (pose.value(6).toString() != registrationId) {
         result.reason = QStringLiteral("카메라 pose가 현재 정합 결과와 다름"); return result;
     }
-    const auto position = poseObject.value(QStringLiteral("position")).toObject();
-    const auto orientation = poseObject.value(QStringLiteral("orientation")).toObject();
-    result.origin = QVector3D(float(position.value(QStringLiteral("x")).toDouble()),
-                              float(position.value(QStringLiteral("y")).toDouble()),
-                              float(position.value(QStringLiteral("z")).toDouble()));
-    result.orientation = QQuaternion(float(orientation.value(QStringLiteral("w")).toDouble()),
-                                     float(orientation.value(QStringLiteral("x")).toDouble()),
-                                     float(orientation.value(QStringLiteral("y")).toDouble()),
-                                     float(orientation.value(QStringLiteral("z")).toDouble())).normalized();
+    result.pose = {pose.value(0).toDouble(), pose.value(1).toDouble(), pose.value(2).toDouble(),
+        pose.value(3).toDouble(), pose.value(4).toDouble(), pose.value(5).toDouble(), true};
+    for (int i = 0; i < 6; ++i) result.pose.valid = result.pose.valid && !pose.value(i).isNull();
+    result.pose.valid = result.pose.valid && std::isfinite(result.pose.x) && std::isfinite(result.pose.y) &&
+        std::isfinite(result.pose.z) && std::isfinite(result.pose.omega) &&
+        std::isfinite(result.pose.phi) && std::isfinite(result.pose.kappa);
+    result.origin = QVector3D(float(result.pose.x), float(result.pose.y), float(result.pose.z));
     QSqlQuery variant(db);
     variant.prepare(QStringLiteral("SELECT calibration_sha256,storage_path FROM image_variant WHERE image_id=? "
         "AND variant_type!='RAW' AND status='VALID' ORDER BY is_active DESC LIMIT 1"));
@@ -166,7 +165,7 @@ Camera camera(QSqlDatabase &db, const QString &projectDb, const QString &imageId
     reader.setAutoTransform(false);
     result.imageTransformation = int(reader.transformation());
     result.valid = std::isfinite(result.fx) && std::isfinite(result.fy) &&
-        result.fx > 0 && result.fy > 0 && !result.orientation.isNull();
+        result.fx > 0 && result.fy > 0 && result.pose.valid;
     if (!result.valid) result.reason = QStringLiteral("카메라 행렬 또는 자세가 유효하지 않음");
     return result;
 }
@@ -225,9 +224,10 @@ void projectedBox(const InspectionMapEngine &engine, const Camera &cameraData,
     const auto pixels = boundaryPixels(geometry, bbox);
     QVector<QVector3D> points;
     for (const auto &pixel : pixels) {
-        const auto ray = InspectionMapEngine::cameraRay(
+        const auto ray = InspectionMapEngine::cameraRayOpk(
             QVector3D(float(pixel.x()), float(pixel.y()), 0), cameraData.fx, cameraData.fy,
-            cameraData.cx, cameraData.cy, cameraData.orientation, cameraData.imageTransformation);
+            cameraData.cx, cameraData.cy, cameraData.pose.omega, cameraData.pose.phi,
+            cameraData.pose.kappa, cameraData.imageTransformation);
         const auto hit = engine.cast(cameraData.origin, ray);
         if (hit.found && hit.faceId == faceId) points.append(hit.point);
     }
@@ -316,9 +316,10 @@ ProjectedDamage project(const InspectionMapEngine &engine, const Camera &cameraD
     for (const auto &path : sourcePaths) {
         QVector<MapHit> hits;
         for (const auto &pixel : path.pixels) {
-            const auto ray = InspectionMapEngine::cameraRay(
+            const auto ray = InspectionMapEngine::cameraRayOpk(
                 QVector3D(float(pixel.x()), float(pixel.y()), 0), cameraData.fx, cameraData.fy,
-                cameraData.cx, cameraData.cy, cameraData.orientation, cameraData.imageTransformation);
+                cameraData.cx, cameraData.cy, cameraData.pose.omega, cameraData.pose.phi,
+                cameraData.pose.kappa, cameraData.imageTransformation);
             const auto hit = engine.cast(cameraData.origin, ray);
             hits.append(hit);
             ++total;
@@ -726,7 +727,8 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
         included.finish();
         QSqlQuery query(db);
         query.prepare(QStringLiteral("SELECT i.image_id,COALESCE(NULLIF(i.display_name,''),i.source_identifier),"
-            "p.pose_json,v.storage_path,v.calibration_sha256 FROM image i "
+            "v.storage_path,v.calibration_sha256,p.x_m,p.y_m,p.z_m,"
+            "p.omega_deg,p.phi_deg,p.kappa_deg,p.registration_id FROM image i "
             "JOIN camera_pose p ON p.image_id=i.image_id AND p.pose_stage='MODEL_ALIGNED' "
             "AND p.status='VALID' JOIN image_variant v ON v.image_id=i.image_id "
             "AND v.variant_type='DEVICE_UNDISTORTED' AND v.status='VALID' AND v.is_active=1 "
@@ -741,27 +743,21 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
         while (query.next()) {
             const QString imageId = query.value(0).toString();
             const QString imageName = query.value(1).toString();
-            const QJsonObject pose = QJsonDocument::fromJson(query.value(2).toByteArray()).object();
-            const QJsonObject position = pose.value(QStringLiteral("position")).toObject();
-            const QJsonObject rotation = pose.value(QStringLiteral("orientation")).toObject();
-            if (pose.value(QStringLiteral("registration_id")).toString() != registrationId ||
-                !std::isfinite(position.value(QStringLiteral("x")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(position.value(QStringLiteral("y")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(position.value(QStringLiteral("z")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(rotation.value(QStringLiteral("w")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(rotation.value(QStringLiteral("x")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(rotation.value(QStringLiteral("y")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                !std::isfinite(rotation.value(QStringLiteral("z")).toDouble(std::numeric_limits<double>::quiet_NaN())) ||
-                (std::pow(rotation.value(QStringLiteral("w")).toDouble(), 2) +
-                 std::pow(rotation.value(QStringLiteral("x")).toDouble(), 2) +
-                 std::pow(rotation.value(QStringLiteral("y")).toDouble(), 2) +
-                 std::pow(rotation.value(QStringLiteral("z")).toDouble(), 2)) < 1e-12) {
+            CameraPoseOpk cameraPose{query.value(4).toDouble(), query.value(5).toDouble(),
+                query.value(6).toDouble(), query.value(7).toDouble(), query.value(8).toDouble(),
+                query.value(9).toDouble(), true};
+            for (int i = 4; i <= 9; ++i) cameraPose.valid = cameraPose.valid && !query.value(i).isNull();
+            cameraPose.valid = cameraPose.valid && std::isfinite(cameraPose.x) &&
+                std::isfinite(cameraPose.y) && std::isfinite(cameraPose.z) &&
+                std::isfinite(cameraPose.omega) && std::isfinite(cameraPose.phi) &&
+                std::isfinite(cameraPose.kappa);
+            if (query.value(10).toString() != registrationId || !cameraPose.valid) {
                 if (error) *error = QStringLiteral("정합 결과와 카메라 자세가 일치하지 않습니다: ") + imageName;
                 return false;
             }
-            const QString sourcePath = projectDir.filePath(query.value(3).toString());
+            const QString sourcePath = projectDir.filePath(query.value(2).toString());
             QFile calibration(projectDir.filePath(QStringLiteral("source/calibration/") +
-                query.value(4).toString() + QStringLiteral(".json")));
+                query.value(3).toString() + QStringLiteral(".json")));
             if (!calibration.open(QIODevice::ReadOnly)) {
                 if (error) *error = QStringLiteral("보정 행렬 파일이 없습니다: ") + imageName;
                 return false;
@@ -795,6 +791,7 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
             QString imageHash;
             if (!copyImageWithHash(sourcePath, outputDir.filePath(relativePath), &imageHash, error))
                 return false;
+            const auto r = opkRotationMatrix(cameraPose.omega, cameraPose.phi, cameraPose.kappa);
             images.append(QJsonObject{
                 {QStringLiteral("image_id"), imageId},
                 {QStringLiteral("image_name"), imageName},
@@ -804,8 +801,14 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
                 {QStringLiteral("width_px"), size.width()},
                 {QStringLiteral("height_px"), size.height()},
                 {QStringLiteral("P"), projection},
-                {QStringLiteral("camera_center_model_m"), position},
-                {QStringLiteral("camera_to_model_quaternion_wxyz"), rotation},
+                {QStringLiteral("camera_center_model_m"), QJsonObject{
+                    {QStringLiteral("x"), cameraPose.x}, {QStringLiteral("y"), cameraPose.y},
+                    {QStringLiteral("z"), cameraPose.z}}},
+                {QStringLiteral("camera_to_model_opk_deg"), cameraOpkJson(cameraPose)},
+                {QStringLiteral("camera_to_model_rotation_matrix"), QJsonArray{
+                    QJsonArray{r(0,0), r(0,1), r(0,2)},
+                    QJsonArray{r(1,0), r(1,1), r(1,2)},
+                    QJsonArray{r(2,0), r(2,1), r(2,2)}}},
                 {QStringLiteral("qt_image_transformation"), transformation},
                 {QStringLiteral("sensor_to_pose_normalized_xy"), imageTransformMatrix(transformation)}
             });
@@ -816,7 +819,8 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
             return false;
         }
         const QJsonObject document{
-            {QStringLiteral("schema"), QStringLiteral("inspectmap.camera_projection.v1")},
+            {QStringLiteral("schema"), QStringLiteral("inspectmap.camera_projection.v2")},
+            {QStringLiteral("opk_convention"), QStringLiteral("camera_to_model; degrees; Rz(kappa)*Ry(phi)*Rx(omega); camera axes forward-left-up")},
             {QStringLiteral("generated_at_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
             {QStringLiteral("coordinate_system"), QJsonObject{
                 {QStringLiteral("frame"), QStringLiteral("MODEL")},
@@ -845,6 +849,36 @@ bool InspectionMapWorkflow::exportCameraProjectionPackage(const QString &project
         if (!output.open(QIODevice::WriteOnly) || output.write(payload) != payload.size() ||
             !output.commit()) {
             if (error) *error = QStringLiteral("카메라 정보 저장 실패: ") + output.errorString();
+            return false;
+        }
+        QStringList rows{QStringLiteral("image_id,image_name,image_path,X_m,Y_m,Z_m,Omega_deg,Phi_deg,Kappa_deg,"
+            "width_px,height_px,qt_image_transformation,P00,P01,P02,P10,P11,P12,P20,P21,P22")};
+        auto csv = [](QString value) {
+            value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+            return QStringLiteral("\"") + value + QStringLiteral("\"");
+        };
+        for (const auto &entry : images) {
+            const auto image = entry.toObject();
+            const auto center = image.value(QStringLiteral("camera_center_model_m")).toObject();
+            const auto opk = image.value(QStringLiteral("camera_to_model_opk_deg")).toObject();
+            QStringList cells{csv(image.value(QStringLiteral("image_id")).toString()),
+                csv(image.value(QStringLiteral("image_name")).toString()),
+                csv(image.value(QStringLiteral("image_path")).toString())};
+            for (const auto &value : {center.value(QStringLiteral("x")), center.value(QStringLiteral("y")),
+                center.value(QStringLiteral("z")), opk.value(QStringLiteral("omega")),
+                opk.value(QStringLiteral("phi")), opk.value(QStringLiteral("kappa"))})
+                cells.append(QString::number(value.toDouble(), 'g', 17));
+            cells.append(QString::number(image.value(QStringLiteral("width_px")).toInt()));
+            cells.append(QString::number(image.value(QStringLiteral("height_px")).toInt()));
+            cells.append(QString::number(image.value(QStringLiteral("qt_image_transformation")).toInt()));
+            for (const auto &row : image.value(QStringLiteral("P")).toArray())
+                for (const auto &value : row.toArray()) cells.append(QString::number(value.toDouble(), 'g', 17));
+            rows.append(cells.join(QLatin1Char(',')));
+        }
+        QSaveFile table(outputDir.filePath(outputInfo.completeBaseName() + QStringLiteral(".csv")));
+        const QByteArray csvBytes = (rows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        if (!table.open(QIODevice::WriteOnly) || table.write(csvBytes) != csvBytes.size() || !table.commit()) {
+            if (error) *error = QStringLiteral("카메라 표 저장 실패: ") + table.errorString();
             return false;
         }
         if (exported) *exported = images.size();

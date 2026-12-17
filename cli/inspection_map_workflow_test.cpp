@@ -1,5 +1,7 @@
 #include "inspection_map_engine.h"
 #include "inspection_map_workflow.h"
+#include "conversion_core.h"
+#include "camera_pose_opk.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -8,6 +10,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QHash>
+#include <QQuaternion>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSqlRecord>
@@ -15,6 +19,24 @@
 #include <QDebug>
 #include <algorithm>
 #include <cstdio>
+
+static QVector3D legacyCameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
+                                 const QQuaternion &orientation, int transformation) {
+    const float right = float((pixel.x() - cx) / fx);
+    const float down = float((pixel.y() - cy) / fy);
+    float orientedRight = right, orientedDown = down;
+    switch (transformation) {
+    case 1: orientedRight = -right; break;
+    case 2: orientedDown = -down; break;
+    case 3: orientedRight = -right; orientedDown = -down; break;
+    case 4: orientedRight = -down; orientedDown = right; break;
+    case 5: orientedRight = down; orientedDown = right; break;
+    case 6: orientedRight = -down; orientedDown = -right; break;
+    case 7: orientedRight = down; orientedDown = -right; break;
+    default: break;
+    }
+    return orientation.rotatedVector(QVector3D(1, -orientedRight, -orientedDown)).normalized();
+}
 
 int main(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
@@ -110,6 +132,7 @@ int main(int argc, char *argv[]) {
     for (const auto &name : calibrationSource.entryList({QStringLiteral("*.json")}, QDir::Files))
         if (!QFile::copy(calibrationSource.filePath(name), QDir(calibrationTarget).filePath(name))) return 5;
     QString inspectionId, datasetId;
+    QHash<QString, QJsonObject> referencePoses;
     {
         const QString connection = QStringLiteral("map-workflow-test");
         {
@@ -120,6 +143,37 @@ int main(int argc, char *argv[]) {
             if (!query.exec(QStringLiteral("SELECT inspection_id,dataset_id FROM registration_result "
                     "WHERE active=1 AND review_status='CONFIRMED' LIMIT 1")) || !query.next()) return 7;
             inspectionId = query.value(0).toString(); datasetId = query.value(1).toString();
+            if (db.record(QStringLiteral("camera_pose")).indexOf(QStringLiteral("pose_json")) >= 0) {
+                if (!query.exec(QStringLiteral("SELECT image_id,pose_json FROM camera_pose "
+                        "WHERE pose_stage='MODEL_ALIGNED' AND status='VALID'"))) return 66;
+                while (query.next()) referencePoses.insert(query.value(0).toString(),
+                    QJsonDocument::fromJson(query.value(1).toByteArray()).object());
+            } else {
+                if (!query.exec(QStringLiteral("SELECT image_id,x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg "
+                        "FROM camera_pose WHERE pose_stage='MODEL_ALIGNED' AND status='VALID'"))) return 66;
+                while (query.next()) {
+                    CameraPoseOpk pose{query.value(1).toDouble(), query.value(2).toDouble(),
+                        query.value(3).toDouble(), query.value(4).toDouble(), query.value(5).toDouble(),
+                        query.value(6).toDouble(), true};
+                    const auto q = opkQuaternion(pose);
+                    referencePoses.insert(query.value(0).toString(), QJsonObject{
+                        {QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), pose.x},
+                            {QStringLiteral("y"), pose.y}, {QStringLiteral("z"), pose.z}}},
+                        {QStringLiteral("opk_deg"), cameraOpkJson(pose)},
+                        {QStringLiteral("orientation"), QJsonObject{{QStringLiteral("w"), q.scalar()},
+                            {QStringLiteral("x"), q.x()}, {QStringLiteral("y"), q.y()},
+                            {QStringLiteral("z"), q.z()}}}});
+                }
+            }
+            if (referencePoses.size() != 24) return 67;
+            if (!query.exec(QStringLiteral("SELECT storage_path FROM image_variant "
+                    "WHERE variant_type='DEVICE_UNDISTORTED' AND is_active=1"))) return 68;
+            while (query.next()) {
+                const QString relative = query.value(0).toString();
+                const QString from = QFileInfo(sourceDb).dir().filePath(relative);
+                const QString to = QDir(temp.path()).filePath(relative);
+                if (!QDir().mkpath(QFileInfo(to).absolutePath()) || !QFile::copy(from, to)) return 69;
+            }
             db.close();
         }
         QSqlDatabase::removeDatabase(connection);
@@ -127,7 +181,8 @@ int main(int argc, char *argv[]) {
     const QString cameraExport = QDir(temp.path()).filePath(QStringLiteral("camera_projection.json"));
     int cameraCount = 0;
     QString cameraError;
-    if (!InspectionMapWorkflow::exportCameraProjectionPackage(sourceDb, inspectionId, datasetId,
+    if (!ConversionCore::ensureSchema(dbPath, &schemaError)) return 53;
+    if (!InspectionMapWorkflow::exportCameraProjectionPackage(dbPath, inspectionId, datasetId,
             cameraExport, &cameraCount, &cameraError)) {
         qCritical().noquote() << cameraError;
         return 48;
@@ -137,8 +192,9 @@ int main(int argc, char *argv[]) {
     const auto cameraDocument = QJsonDocument::fromJson(cameraFile.readAll()).object();
     const auto images = cameraDocument.value(QStringLiteral("images")).toArray();
     if (cameraDocument.value(QStringLiteral("schema")).toString() !=
-            QStringLiteral("inspectmap.camera_projection.v1") || images.size() != cameraCount ||
+            QStringLiteral("inspectmap.camera_projection.v2") || images.size() != cameraCount ||
         images.size() != 24) return 50;
+    if (QFileInfo(QDir(temp.path()).filePath(QStringLiteral("camera_projection.csv"))).size() < 1000) return 52;
     for (const auto &value : images) {
         const auto image = value.toObject();
         const auto size = QFileInfo(QDir(temp.path()).filePath(image.value(QStringLiteral("image_path")).toString()));
@@ -146,11 +202,118 @@ int main(int argc, char *argv[]) {
             image.value(QStringLiteral("P")).toArray().size() != 3 ||
             image.value(QStringLiteral("sensor_to_pose_normalized_xy")).toArray().size() != 2 ||
             image.value(QStringLiteral("camera_center_model_m")).toObject().isEmpty() ||
+            image.value(QStringLiteral("camera_to_model_opk_deg")).toObject().size() != 3 ||
+            image.value(QStringLiteral("camera_to_model_rotation_matrix")).toArray().size() != 3 ||
+            image.contains(QStringLiteral("camera_to_model_quaternion_wxyz")) ||
             image.value(QStringLiteral("image_sha256")).toString().size() != 64) return 51;
+    }
+    {
+        const QString connection = QStringLiteral("camera-opk-regression");
+        int compared = 0;
+        {
+            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            db.setDatabaseName(dbPath);
+            if (!db.open()) return 54;
+            const auto columns = db.record(QStringLiteral("camera_pose"));
+            if (columns.indexOf(QStringLiteral("pose_json")) >= 0 ||
+                columns.indexOf(QStringLiteral("x_m")) < 0 ||
+                columns.indexOf(QStringLiteral("omega_deg")) < 0) return 70;
+            QSqlQuery query(db);
+            if (!query.exec(QStringLiteral("SELECT image_id,x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg "
+                    "FROM camera_pose WHERE pose_stage='MODEL_ALIGNED' AND status='VALID'"))) return 55;
+            while (query.next()) {
+                const auto pose = referencePoses.value(query.value(0).toString());
+                const auto original = pose.value(QStringLiteral("orientation")).toObject();
+                const QQuaternion q(float(original.value(QStringLiteral("w")).toDouble()),
+                    float(original.value(QStringLiteral("x")).toDouble()),
+                    float(original.value(QStringLiteral("y")).toDouble()),
+                    float(original.value(QStringLiteral("z")).toDouble()));
+                if (q.isNull() || query.value(1).isNull() || query.value(2).isNull() ||
+                    query.value(3).isNull() || query.value(4).isNull() ||
+                    query.value(5).isNull() || query.value(6).isNull()) return 56;
+                const auto opk = cameraPoseFromJson(pose);
+                if (!opk.valid || std::abs(opk.x - query.value(1).toDouble()) > 1e-8 ||
+                    std::abs(opk.y - query.value(2).toDouble()) > 1e-8 ||
+                    std::abs(opk.z - query.value(3).toDouble()) > 1e-8 ||
+                    std::abs(opk.omega - query.value(4).toDouble()) > 1e-8 ||
+                    std::abs(opk.phi - query.value(5).toDouble()) > 1e-8 ||
+                    std::abs(opk.kappa - query.value(6).toDouble()) > 1e-8) return 57;
+                for (const QVector3D pixel : {QVector3D(0,0,0), QVector3D(0.2f,-0.1f,0),
+                                              QVector3D(-0.4f,0.3f,0)}) {
+                    const QVector3D oldRay = q.normalized().rotatedVector(
+                        QVector3D(1, -pixel.x(), -pixel.y())).normalized();
+                    const QVector3D newRay = InspectionMapEngine::cameraRayOpk(pixel, 1, 1, 0, 0,
+                        opk.omega, opk.phi, opk.kappa);
+                    if ((oldRay - newRay).length() > 1e-5f) return 58;
+                }
+                ++compared;
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connection);
+        if (compared != 24) return 59;
     }
     InspectionMapEngine engine;
     QString error;
     if (!engine.load(modelRoot, &error)) { qCritical().noquote() << error; return 8; }
+    QHash<QString, QJsonObject> cameraByImage;
+    for (const auto &entry : images) {
+        const auto image = entry.toObject();
+        cameraByImage.insert(image.value(QStringLiteral("image_id")).toString(), image);
+    }
+    {
+        const QString connection = QStringLiteral("camera-pixel-regression");
+        int compared = 0;
+        {
+            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            db.setDatabaseName(dbPath);
+            if (!db.open()) return 60;
+            QSqlQuery query(db);
+            if (!query.exec(QStringLiteral("SELECT r.image_id,o.geometry_json "
+                "FROM damage_object o JOIN damage_result r ON r.result_id=o.result_id "
+                "WHERE o.review_state='ACCEPTED' AND o.review_confirmed=1 AND r.active=1"))) return 61;
+            while (query.next()) {
+                const auto image = cameraByImage.value(query.value(0).toString());
+                if (image.isEmpty()) return 62;
+                const auto matrix = image.value(QStringLiteral("P")).toArray();
+                const double fx = matrix[0].toArray()[0].toDouble(), fy = matrix[1].toArray()[1].toDouble();
+                const double cx = matrix[0].toArray()[2].toDouble(), cy = matrix[1].toArray()[2].toDouble();
+                const auto sourcePose = referencePoses.value(query.value(0).toString());
+                const auto orientation = sourcePose.value(QStringLiteral("orientation")).toObject();
+                const QQuaternion q(float(orientation.value(QStringLiteral("w")).toDouble()),
+                    float(orientation.value(QStringLiteral("x")).toDouble()),
+                    float(orientation.value(QStringLiteral("y")).toDouble()),
+                    float(orientation.value(QStringLiteral("z")).toDouble()));
+                const auto opk = cameraPoseFromJson(sourcePose);
+                const QVector3D origin(float(opk.x), float(opk.y), float(opk.z));
+                const int transform = image.value(QStringLiteral("qt_image_transformation")).toInt();
+                const auto geometry = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+                for (const auto &lineValue : geometry.value(QStringLiteral("lines")).toArray()) {
+                    const auto line = lineValue.toArray();
+                    const int stride = std::max(1, int((line.size() + 255) / 256));
+                    for (int i = 0; i < line.size(); i += stride) {
+                        const auto point = line[i].toArray();
+                        if (point.size() < 2) continue;
+                        const QVector3D pixel(float(point[0].toDouble()), float(point[1].toDouble()), 0);
+                        const auto oldRay = legacyCameraRay(pixel, fx, fy, cx, cy, q, transform);
+                        const auto newRay = InspectionMapEngine::cameraRayOpk(pixel, fx, fy, cx, cy,
+                            opk.omega, opk.phi, opk.kappa, transform);
+                        if ((oldRay-newRay).length() > 1e-5f) return 63;
+                        const auto oldHit = engine.cast(origin, oldRay);
+                        const auto newHit = engine.cast(origin, newRay);
+                        if (oldHit.found != newHit.found ||
+                            (oldHit.found && (oldHit.partId != newHit.partId ||
+                                (oldHit.point-newHit.point).length() > 0.001f))) return 64;
+                        ++compared;
+                    }
+                }
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connection);
+        if (compared < 24) return 65;
+        std::fprintf(stdout, "OPK regression: 24 cameras, %d damage pixels matched within 1 mm\n", compared);
+    }
     ProjectionBatch first;
     if (!InspectionMapWorkflow::run(dbPath, inspectionId, datasetId, engine, &first, &error)) {
         std::fprintf(stderr, "Projection failed: %s\n", qPrintable(error)); return 9;

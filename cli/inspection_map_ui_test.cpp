@@ -4,6 +4,7 @@
 
 #include <QTemporaryDir>
 #include <QSet>
+#include <cstdio>
 
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
@@ -12,7 +13,12 @@ int main(int argc, char *argv[]) {
     QTemporaryDir temp;
     if (!temp.isValid()) return 2;
     const QString dbPath = QDir(temp.path()).filePath(QStringLiteral("project.sqlite"));
-    if (!QFile::copy(sourceDb, dbPath)) return 3;
+    QFile sourceFile(sourceDb);
+    if (!sourceFile.copy(dbPath)) {
+        std::fprintf(stderr, "Fixture DB copy failed: %s -> %s: %s\n",
+            qPrintable(sourceDb), qPrintable(dbPath), qPrintable(sourceFile.errorString()));
+        return 3;
+    }
     const QDir calibrationSource(QFileInfo(sourceDb).dir().filePath(QStringLiteral("source/calibration")));
     const QString calibrationTarget = QDir(temp.path()).filePath(QStringLiteral("source/calibration"));
     if (!QDir().mkpath(calibrationTarget)) return 4;
@@ -43,13 +49,17 @@ int main(int argc, char *argv[]) {
     MapWindow window(dbPath, {});
     window.setAttribute(Qt::WA_DontShowOnScreen);
     window.show();
-    const auto parts = window.findChildren<QListWidget *>();
-    if (parts.size() < 2 || parts[0]->count() < 26 || parts[1]->count() == 0) return 6;
+    const QList<QListWidget *> parts{window.findChild<QListWidget *>(QStringLiteral("partList")),
+        window.findChild<QListWidget *>(QStringLiteral("drawingList"))};
+    if (!parts[0] || !parts[1] || parts[0]->count() < 26) return 6;
+    if (parts[1]->count() == 0)
+        parts[0]->setCurrentRow(parts[0]->currentRow() == 0 ? 1 : 0);
+    if (parts[1]->count() == 0) return 6;
     window.runForBatch();
     const QString pdf = QDir(temp.path()).filePath(QStringLiteral("map-draft.pdf"));
     window.exportForBatch(QStringLiteral("SP-PY3-LSH-R04"), pdf);
     if (QFileInfo(pdf).size() < 1000) return 7;
-    QString inspectionId, datasetId;
+    QString inspectionId, datasetId, modelRoot;
     {
         const QString connection = QStringLiteral("map-ui-test");
         {
@@ -60,6 +70,11 @@ int main(int argc, char *argv[]) {
             if (!query.exec(QStringLiteral("SELECT inspection_id,dataset_id FROM map_projection_run "
                     "WHERE active=1 LIMIT 1")) || !query.next()) return 9;
             inspectionId = query.value(0).toString(); datasetId = query.value(1).toString();
+            query.prepare(QStringLiteral("SELECT model_root FROM registration_result "
+                "WHERE registration_id=(SELECT registration_id FROM map_projection_run "
+                "WHERE active=1 LIMIT 1)"));
+            if (!query.exec() || !query.next()) return 15;
+            modelRoot = query.value(0).toString();
             db.close();
         }
         QSqlDatabase::removeDatabase(connection);
@@ -154,7 +169,7 @@ int main(int argc, char *argv[]) {
     }
     if (previousNumber < 10) return 44;
     InspectionMapEngine engine;
-    if (!engine.load(QFileInfo(sourceDb).dir().filePath(QStringLiteral("../Data/model")), &error)) return 15;
+    if (!engine.load(modelRoot, &error)) return 15;
     const auto *referenceDrawing = engine.drawing(QStringLiteral("SP-PY3-LSH-R04-IN-FR"));
     if (!referenceDrawing || referenceDrawing->lines.isEmpty()) return 49;
     QGraphicsScene referenceOnly;

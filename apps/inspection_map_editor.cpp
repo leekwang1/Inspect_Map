@@ -1,4 +1,5 @@
 #include "damage_store.h"
+#include "conversion_core.h"
 #include "inspection_map_engine.h"
 #include "inspection_map_workflow.h"
 #include "map_damage_3d_view.h"
@@ -50,6 +51,7 @@
 #include <QWheelEvent>
 #include <QMouseEvent>
 #include <QRubberBand>
+#include <utility>
 #include <QSet>
 #include <QSignalBlocker>
 #include <functional>
@@ -392,6 +394,26 @@ void fillMapSheetScene(QGraphicsScene *scene, const QString &part, const Inspect
     if (!scene->items().isEmpty()) scene->setSceneRect(scene->itemsBoundingRect().adjusted(-0.4, -0.4, 0.4, 0.4));
 }
 
+MapDrawing unrollReferenceDrawing(const MapDrawing &drawing, const UnrollSheet &sheet) {
+    MapDrawing reference = drawing;
+    if (!sheet.modelOriented || drawing.verticalAxis != 2) return reference;
+    for (const auto &face : sheet.faces) {
+        if (face.partId != drawing.partId || face.direction != QStringLiteral("FR")) continue;
+        for (const auto &triangle : face.triangles) {
+            for (const auto &edge : {std::pair{triangle.source.b-triangle.source.a,
+                                              triangle.b-triangle.a},
+                                     std::pair{triangle.source.c-triangle.source.a,
+                                              triangle.c-triangle.a}}) {
+                const double world = drawing.horizontalAxis == 0 ? edge.first.x() : edge.first.y();
+                if (std::abs(world) < 0.05 || std::abs(edge.second.x()) < 0.05) continue;
+                reference.horizontalSign = world*edge.second.x() < 0 ? -1 : 1;
+                return reference;
+            }
+        }
+    }
+    return reference;
+}
+
 QPointF verifiedUnrollOffset(const UnrollSheet &sheet, const InspectionMapEngine &engine) {
     QRectF referenceBounds;
     bool hasReference = false;
@@ -399,7 +421,7 @@ QPointF verifiedUnrollOffset(const UnrollSheet &sheet, const InspectionMapEngine
         if (!sheet.parts.contains(drawing.partId) ||
             !(sheet.side == QStringLiteral("GEN") ? drawing.id.endsWith(QStringLiteral("-FR")) :
               drawing.id.endsWith(sheet.side + QStringLiteral("-FR")))) continue;
-        const QRectF bounds = drawingBounds(drawing);
+        const QRectF bounds = drawingBounds(unrollReferenceDrawing(drawing, sheet));
         referenceBounds = hasReference ? referenceBounds.united(bounds) : bounds;
         hasReference = true;
     }
@@ -423,10 +445,11 @@ void fillVerifiedUnrollScene(QGraphicsScene *scene, const UnrollSheet &sheet,
         if (!sheet.parts.contains(drawing.partId) ||
             !(sheet.side == QStringLiteral("GEN") ? drawing.id.endsWith(QStringLiteral("-FR")) :
               drawing.id.endsWith(sheet.side + QStringLiteral("-FR")))) continue;
-        const QRectF bounds = drawingBounds(drawing);
+        const MapDrawing reference = unrollReferenceDrawing(drawing, sheet);
+        const QRectF bounds = drawingBounds(reference);
         referenceBounds = hasReference ? referenceBounds.united(bounds) : bounds;
         hasReference = true;
-        addDrawingAt(scene, drawing, batch, {}, {}, false);
+        addDrawingAt(scene, reference, batch, {}, {}, false);
     }
     if (sheet.faces.isEmpty()) return;
     const QPointF shift = verifiedUnrollOffset(sheet, engine);
@@ -725,6 +748,7 @@ public:
         leftLayout->setContentsMargins(16, 10, 8, 16);
         leftLayout->addWidget(new QLabel(QStringLiteral("부재")));
         parts_ = new QListWidget;
+        parts_->setObjectName(QStringLiteral("partList"));
         connect(parts_, &QListWidget::currentRowChanged, this, [this] {
             refreshDrawings();
             refresh3DParts();
@@ -732,6 +756,7 @@ public:
         leftLayout->addWidget(parts_, 1);
         leftLayout->addWidget(new QLabel(QStringLiteral("도면 방향")));
         drawings_ = new QListWidget;
+        drawings_->setObjectName(QStringLiteral("drawingList"));
         connect(drawings_, &QListWidget::currentRowChanged, this, [this] { refreshView(); });
         leftLayout->addWidget(drawings_, 1);
         split->addWidget(left);
@@ -1083,6 +1108,11 @@ private:
     bool isUnroll() const { return mode_->currentData().toString() == QStringLiteral("unroll"); }
     QString currentPart() const { return parts_->currentItem() ? parts_->currentItem()->data(Qt::UserRole).toString() : QString(); }
     bool openProject() {
+        QString poseSchemaError;
+        if (!ConversionCore::ensureSchema(projectDb_, &poseSchemaError)) {
+            QMessageBox::warning(this, QStringLiteral("프로젝트 열기 실패"), poseSchemaError);
+            return false;
+        }
         projectLabel_->setText(QFileInfo(projectDb_).absolutePath());
         const QString connection = QStringLiteral("map-editor-discovery");
         QString root;
@@ -1139,20 +1169,17 @@ private:
                 db.setDatabaseName(projectDb_);
                 if (db.open()) {
                     QSqlQuery poses(db);
-                    poses.prepare(QStringLiteral("SELECT i.image_id,p.pose_json FROM image i "
+                    poses.prepare(QStringLiteral("SELECT i.image_id,p.x_m,p.y_m,p.z_m,p.registration_id FROM image i "
                         "JOIN camera_pose p ON p.image_id=i.image_id WHERE i.dataset_id=? "
                         "AND p.pose_stage='MODEL_ALIGNED' AND p.status='VALID'"));
                     poses.addBindValue(dataset_->currentData().toString());
                     if (poses.exec()) while (poses.next()) {
-                        const auto pose = QJsonDocument::fromJson(poses.value(1).toByteArray()).object();
-                        if (pose.value(QStringLiteral("registration_id")).toString() != batch_.registrationId)
+                        if (poses.value(4).toString() != batch_.registrationId)
                             continue;
-                        const auto position = pose.value(QStringLiteral("position")).toObject();
-                        if (position.isEmpty()) continue;
+                        if (poses.value(1).isNull() || poses.value(2).isNull() || poses.value(3).isNull()) continue;
                         cameraOrigins.insert(poses.value(0).toString(),
-                            QVector3D(float(position.value(QStringLiteral("x")).toDouble()),
-                                      float(position.value(QStringLiteral("y")).toDouble()),
-                                      float(position.value(QStringLiteral("z")).toDouble())));
+                            QVector3D(float(poses.value(1).toDouble()), float(poses.value(2).toDouble()),
+                                      float(poses.value(3).toDouble())));
                     }
                     db.close();
                 }
@@ -1806,7 +1833,7 @@ private:
             return;
         }
         QMessageBox::information(this, QStringLiteral("내보내기 완료"),
-            QStringLiteral("보정 영상 %1장과 카메라 정보를 저장했습니다.\n%2").arg(count).arg(path));
+            QStringLiteral("보정 영상 %1장과 카메라 XYZ·OPK, P 정보를 저장했습니다.\n%2").arg(count).arg(path));
     }
 
     bool writePartHtml(const QString &part, const QString &path) {

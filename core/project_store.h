@@ -27,6 +27,16 @@ struct FacilityInfo {
     QString description;
 };
 
+struct ModelMapFrame {
+    int epsg = 0; // 0 means no map CRS has been assigned.
+    double x = 0;
+    double y = 0;
+    double z = 0;
+    double omega = 0;
+    double phi = 0;
+    double kappa = 0;
+};
+
 struct InspectionInfo {
     QString id;
     QString facilityId;
@@ -86,6 +96,8 @@ public:
     static bool addInspection(const QString &databasePath, const QString &facilityId, const QString &name, const QString &type, QString *error);
     static bool addInspection(const QString &databasePath, const InspectionInfo &inspection, QString *error, QString *createdId = nullptr);
     static bool facilityModelPath(const QString &databasePath, const QString &facilityId, QString *modelRoot, QString *error);
+    static bool modelMapFrame(const QString &databasePath, const QString &facilityId, ModelMapFrame *frame, QString *error);
+    static bool setModelMapFrame(const QString &databasePath, const QString &facilityId, const ModelMapFrame &frame, QString *error);
     static bool inspectionCloudPath(const QString &databasePath, const QString &inspectionId, QString *cloudPath, QString *error);
     static bool setFacilityModelPath(const QString &databasePath, const QString &facilityId, const QString &modelRoot, QString *error);
     static bool setInspectionCloudPath(const QString &databasePath, const QString &inspectionId, const QString &cloudPath, QString *error);

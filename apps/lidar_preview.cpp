@@ -1,4 +1,5 @@
 #include "lidar_preview.h"
+#include "../core/camera_pose_opk.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -95,21 +96,12 @@ CloudPreview readLasPreview(const QString &path, int maxPoints) {
     return result;
 }
 
-PreviewCamera parsePreviewCamera(const QString &poseJson) {
+PreviewCamera previewCamera(const CameraPoseOpk &pose) {
     PreviewCamera camera;
-    const auto document = QJsonDocument::fromJson(poseJson.toUtf8());
-    const auto pose = document.object();
-    const auto position = pose.value(QStringLiteral("position")).toObject();
-    const auto orientation = pose.value(QStringLiteral("orientation")).toObject();
-    if (position.isEmpty() || orientation.isEmpty()) return camera;
-    camera.position = QVector3D(float(position.value(QStringLiteral("x")).toDouble()),
-        float(position.value(QStringLiteral("y")).toDouble()),
-        float(position.value(QStringLiteral("z")).toDouble()));
-    camera.orientation = QQuaternion(float(orientation.value(QStringLiteral("w")).toDouble()),
-        float(orientation.value(QStringLiteral("x")).toDouble()),
-        float(orientation.value(QStringLiteral("y")).toDouble()),
-        float(orientation.value(QStringLiteral("z")).toDouble())).normalized();
-    camera.valid = !camera.orientation.isNull();
+    if (!pose.valid) return camera;
+    camera.position = QVector3D(float(pose.x), float(pose.y), float(pose.z));
+    camera.orientation = opkQuaternion(pose);
+    camera.valid = true;
     return camera;
 }
 

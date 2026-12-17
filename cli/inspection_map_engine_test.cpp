@@ -46,6 +46,41 @@ int main(int argc, char *argv[]) {
     const QString frontDrawing = QStringLiteral("SP-PY3-LSH-R03-IN-FR");
     const QString frontFace = QStringLiteral("SP-PY3-LSH-R03-IN-FR-02");
     const QVector3D insideCamera(0, -0.65f, 10);
+    auto frontDirection = [&](const QString &faceId) {
+        const auto *current = engine.unrollSheet(QStringLiteral("SP-PY3-LSH|IN"));
+        if (!current) return 0.0;
+        for (const auto &face : current->faces) if (face.faceId == faceId)
+            for (const auto &triangle : face.triangles) {
+                const double dx = triangle.source.b.x()-triangle.source.a.x();
+                if (std::abs(dx) < 0.05) continue;
+                QPointF a, b;
+                if (!current->point(faceId, triangle.source.a, &a) ||
+                    !current->point(faceId, triangle.source.b, &b)) return 0.0;
+                return dx*(b.x()-a.x());
+            }
+        return 0.0;
+    };
+    const QString upperFront = QStringLiteral("SP-PY3-LSH-R04-IN-FR-02");
+    const double baseR03 = frontDirection(frontFace), baseR04 = frontDirection(upperFront);
+    if (baseR03 >= -0.001 || baseR04 >= -0.001) return 28;
+    bool sharedBoundary = false;
+    const auto *series = engine.unrollSheet(QStringLiteral("SP-PY3-LSH|IN"));
+    for (const auto &lower : series->faces) if (lower.faceId == frontFace)
+        for (const auto &upper : series->faces) if (upper.faceId == upperFront)
+            for (const auto &lowerTriangle : lower.triangles)
+                for (const auto &lowerPoint : {lowerTriangle.source.a, lowerTriangle.source.b,
+                                               lowerTriangle.source.c})
+                    for (const auto &upperTriangle : upper.triangles)
+                        for (const auto &upperPoint : {upperTriangle.source.a, upperTriangle.source.b,
+                                                       upperTriangle.source.c}) {
+                            if ((lowerPoint-upperPoint).length() > 0.0001f) continue;
+                            QPointF a, b;
+                            if (!series->point(frontFace, lowerPoint, &a) ||
+                                !series->point(upperFront, upperPoint, &b) ||
+                                (a-b).manhattanLength() > 0.001) return 32;
+                            sharedBoundary = true;
+                        }
+    if (!sharedBoundary) return 33;
     engine.orientToCameras({{frontDrawing, insideCamera}}, {{frontFace, insideCamera}});
     const auto *orientedDrawing = engine.drawing(frontDrawing);
     if (!orientedDrawing || orientedDrawing->horizontalSign != -1 ||
@@ -66,8 +101,15 @@ int main(int argc, char *argv[]) {
         }
     }
     if (!checkedFront) return 26;
+    if (std::abs(frontDirection(frontFace)-baseR03) > 0.001 ||
+        std::abs(frontDirection(upperFront)-baseR04) > 0.001) return 29;
+    engine.orientToCameras({}, {{frontFace, QVector3D(0, -3, 10)}});
+    if (std::abs(frontDirection(frontFace)-baseR03) > 0.001 ||
+        std::abs(frontDirection(upperFront)-baseR04) > 0.001) return 30;
     engine.orientToCameras({}, {});
     if (engine.drawing(frontDrawing)->horizontalSign != 1) return 27;
+    if (std::abs(frontDirection(frontFace)-baseR03) > 0.001 ||
+        std::abs(frontDirection(upperFront)-baseR04) > 0.001) return 31;
     qInfo() << "Parts" << engine.parts().size() << "faces" << engine.triangleCount()
             << "drawings" << engine.drawings().size() << "unroll sheets" << engine.unrollSheets().size()
             << "LSH exterior faces" << sheet->faces.size();

@@ -367,15 +367,18 @@ bool MapDamage3DView::load(const QString &projectDb, const QString &inspectionId
             if (!registrationId.isEmpty()) {
                 QSqlQuery poses(db);
                 poses.prepare(QStringLiteral("SELECT i.image_id,COALESCE(NULLIF(i.display_name,''),i.source_identifier),"
-                    "p.pose_json FROM image i JOIN camera_pose p ON p.image_id=i.image_id "
+                    "p.x_m,p.y_m,p.z_m,p.omega_deg,p.phi_deg,p.kappa_deg,p.registration_id "
+                    "FROM image i JOIN camera_pose p ON p.image_id=i.image_id "
                     "WHERE i.dataset_id=? AND p.pose_stage='MODEL_ALIGNED' AND p.status='VALID' "
                     "ORDER BY i.capture_time,i.display_name,i.image_id"));
                 poses.addBindValue(datasetId);
                 if (poses.exec()) while (poses.next()) {
-                    const QString poseJson = poses.value(2).toString();
-                    const auto poseObject = QJsonDocument::fromJson(poseJson.toUtf8()).object();
-                    if (poseObject.value(QStringLiteral("registration_id")).toString() != registrationId) continue;
-                    const auto pose = parsePreviewCamera(poseJson);
+                    if (poses.value(8).toString() != registrationId) continue;
+                    CameraPoseOpk values{poses.value(2).toDouble(), poses.value(3).toDouble(),
+                        poses.value(4).toDouble(), poses.value(5).toDouble(),
+                        poses.value(6).toDouble(), poses.value(7).toDouble(), true};
+                    for (int i = 2; i <= 7; ++i) values.valid = values.valid && !poses.value(i).isNull();
+                    const auto pose = previewCamera(values);
                     if (!pose.valid) continue;
                     Camera camera{poses.value(0).toString(), poses.value(1).toString(), pose};
                     QSqlQuery variant(db);

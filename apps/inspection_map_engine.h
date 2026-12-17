@@ -52,6 +52,7 @@ struct UnrollSheet {
     QString id;
     QString series;
     QString side;
+    bool modelOriented = false;
     QVector<UnrollFace> faces;
     QStringList parts;
     bool point(const QString &faceId, const QVector3D &world, QPointF *unrolled) const;
@@ -72,6 +73,8 @@ public:
     static QPointF drawingPoint(const MapDrawing &drawing, const QVector3D &point);
     static QVector3D cameraRay(const QVector3D &pixel, double fx, double fy, double cx, double cy,
                                const QQuaternion &orientation, int imageTransformation = 0);
+    static QVector3D cameraRayOpk(const QVector3D &pixel, double fx, double fy, double cx, double cy,
+                                  double omega, double phi, double kappa, int imageTransformation = 0);
     int triangleCount() const { return triangles_.size(); }
 
 private:

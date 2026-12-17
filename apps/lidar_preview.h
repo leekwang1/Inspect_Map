@@ -4,6 +4,7 @@
 #include <QVector3D>
 #include <QVector>
 #include <QWidget>
+#include "../core/camera_pose_opk.h"
 #ifdef INSPECTMAP_WITH_VTK
 #include <QVTKOpenGLNativeWidget.h>
 #include <vtkSmartPointer.h>
@@ -28,7 +29,7 @@ struct PreviewCamera {
 };
 
 CloudPreview readLasPreview(const QString &path, int maxPoints = 300000);
-PreviewCamera parsePreviewCamera(const QString &poseJson);
+PreviewCamera previewCamera(const CameraPoseOpk &pose);
 
 class LidarPreview : public
 #ifdef INSPECTMAP_WITH_VTK

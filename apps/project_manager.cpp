@@ -4,6 +4,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -23,6 +24,7 @@
 #include <QSqlQuery>
 #include <QSqlRecord>
 #include <QSplitter>
+#include <QSpinBox>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
@@ -526,12 +528,15 @@ private:
         auto *facilityActions = new QHBoxLayout;
         auto *addFacility = new QPushButton(QStringLiteral("시설물 추가"));
         auto *editFacilityButton = new QPushButton(QStringLiteral("선택 시설물 편집"));
+        auto *editMapFrameButton = new QPushButton(QStringLiteral("모델 지도 좌표계"));
         facilityActions->addWidget(addFacility);
         facilityActions->addWidget(editFacilityButton);
+        facilityActions->addWidget(editMapFrameButton);
         facilityActions->addStretch();
         layout->addLayout(facilityActions);
         connect(addFacility, &QPushButton::clicked, this, [this] { editFacility(true); });
         connect(editFacilityButton, &QPushButton::clicked, this, [this] { editFacility(false); });
+        connect(editMapFrameButton, &QPushButton::clicked, this, [this] { editModelMapFrame(); });
 
         layout->addWidget(heading(QStringLiteral("선택 시설물의 점검")));
         inspectionTable_ = new QTableWidget(0, 3);
@@ -910,13 +915,74 @@ private:
             if (inspection.id == selectedInspectionId_) text += QStringLiteral(" / ") + inspection.name;
         scope_->setText(text);
         QString model, cloud, error;
+        ModelMapFrame frame;
         if (!selectedFacilityId_.isEmpty())
             ProjectStore::facilityModelPath(projectDb_, selectedFacilityId_, &model, &error);
+        if (!selectedFacilityId_.isEmpty())
+            ProjectStore::modelMapFrame(projectDb_, selectedFacilityId_, &frame, &error);
         if (!selectedInspectionId_.isEmpty())
             ProjectStore::inspectionCloudPath(projectDb_, selectedInspectionId_, &cloud, &error);
-        inputDetail_->setText(QStringLiteral("모델: %1\nLAS: %2")
+        inputDetail_->setText(QStringLiteral("모델: %1\nLAS: %2\n지도 좌표계: %3\n"
+            "모델 원점 XYZ: %4, %5, %6\n모델 회전 OPK: %7°, %8°, %9°")
             .arg(model.isEmpty() ? QStringLiteral("미등록") : model,
-                 cloud.isEmpty() ? QStringLiteral("미등록") : cloud));
+                 cloud.isEmpty() ? QStringLiteral("미등록") : cloud,
+                 frame.epsg ? QStringLiteral("EPSG:%1").arg(frame.epsg) : QStringLiteral("미지정"))
+            .arg(frame.x, 0, 'g', 12).arg(frame.y, 0, 'g', 12).arg(frame.z, 0, 'g', 12)
+            .arg(frame.omega, 0, 'g', 10).arg(frame.phi, 0, 'g', 10).arg(frame.kappa, 0, 'g', 10));
+    }
+
+    void editModelMapFrame() {
+        if (selectedFacilityId_.isEmpty()) return;
+        ModelMapFrame frame;
+        QString error;
+        if (!ProjectStore::modelMapFrame(projectDb_, selectedFacilityId_, &frame, &error)) {
+            QMessageBox::warning(this, QStringLiteral("모델 지도 좌표계 읽기 실패"), error);
+            return;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("모델 지도 좌표계"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout;
+        auto *epsg = new QSpinBox;
+        epsg->setRange(0, 999999);
+        epsg->setSpecialValueText(QStringLiteral("미지정"));
+        epsg->setValue(frame.epsg);
+        form->addRow(QStringLiteral("EPSG"), epsg);
+        auto number = [&](const QString &label, double value, double bound, int decimals) {
+            auto *field = new QDoubleSpinBox;
+            field->setRange(-bound, bound);
+            field->setDecimals(decimals);
+            field->setSingleStep(decimals == 6 ? 1.0 : 0.1);
+            field->setValue(value);
+            form->addRow(label, field);
+            return field;
+        };
+        auto *x = number(QStringLiteral("모델 원점 X"), frame.x, 1e10, 6);
+        auto *y = number(QStringLiteral("모델 원점 Y"), frame.y, 1e10, 6);
+        auto *z = number(QStringLiteral("모델 원점 Z"), frame.z, 1e10, 6);
+        auto *omega = number(QStringLiteral("Omega (°)"), frame.omega, 360, 4);
+        auto *phi = number(QStringLiteral("Phi (°)"), frame.phi, 360, 4);
+        auto *kappa = number(QStringLiteral("Kappa (°)"), frame.kappa, 360, 4);
+        layout->addLayout(form);
+        auto *note = new QLabel(QStringLiteral("모델 좌표계의 원점과 축을 지도 좌표계에 놓는 값입니다. "
+            "EPSG 미지정은 지도 위치가 아직 확정되지 않았다는 뜻입니다. 기존 투영 좌표는 변경되지 않습니다."));
+        note->setWordWrap(true);
+        layout->addWidget(note);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            frame = {epsg->value(), x->value(), y->value(), z->value(),
+                omega->value(), phi->value(), kappa->value()};
+            QString saveError;
+            if (!ProjectStore::setModelMapFrame(projectDb_, selectedFacilityId_, frame, &saveError)) {
+                QMessageBox::warning(&dialog, QStringLiteral("모델 지도 좌표계 저장 실패"), saveError);
+                return;
+            }
+            dialog.accept();
+            updateScope();
+        });
+        dialog.exec();
     }
 
     void refreshTree() {

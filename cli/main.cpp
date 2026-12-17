@@ -308,6 +308,41 @@ int main(int argc, char *argv[]) {
             err << "self-test failed: " << error << Qt::endl;
             return 1;
         }
+        ModelMapFrame modelFrame;
+        const ModelMapFrame located{5186, 200000.25, 550000.5, 42.75, 1.5, -2.25, 90.0};
+        if (!ProjectStore::modelMapFrame(path, facilities[0].id, &modelFrame, &error) ||
+            modelFrame.epsg != 0 || modelFrame.x != 0 || modelFrame.kappa != 0 ||
+            !ProjectStore::setModelMapFrame(path, facilities[0].id, located, &error) ||
+            !ProjectStore::modelMapFrame(path, facilities[0].id, &modelFrame, &error) ||
+            modelFrame.epsg != located.epsg || modelFrame.x != located.x ||
+            modelFrame.y != located.y || modelFrame.z != located.z ||
+            modelFrame.omega != located.omega || modelFrame.phi != located.phi ||
+            modelFrame.kappa != located.kappa ||
+            ProjectStore::setModelMapFrame(path, facilities[0].id, ModelMapFrame{-1}, &error)) {
+            err << "model map frame failed: " << error << Qt::endl;
+            return 1;
+        }
+        error.clear();
+        // Simulate a pre-georeferencing project in the temporary test database.
+        {
+            const QString connection = QStringLiteral("model-frame-migration-test");
+            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            db.setDatabaseName(path);
+            if (!db.open()) return 1;
+            QSqlQuery query(db);
+            if (!query.exec(QStringLiteral("DROP TABLE facility_model_frame")) ||
+                !query.exec(QStringLiteral("DELETE FROM schema_version WHERE version=5")) ||
+                !query.exec(QStringLiteral("INSERT INTO schema_version VALUES(4,'2026-01-01','0.1.0','bootstrap-v4')"))) return 1;
+            db.close();
+            db = {};
+            QSqlDatabase::removeDatabase(connection);
+        }
+        if (!ProjectStore::ensureManagerSchema(path, &error) ||
+            !ProjectStore::modelMapFrame(path, facilities[0].id, &modelFrame, &error) ||
+            modelFrame.epsg != 0 || modelFrame.x != 0 || modelFrame.omega != 0) {
+            err << "model map frame migration failed: " << error << Qt::endl;
+            return 1;
+        }
         auto updatedFacility = facilities[0];
         updatedFacility.address = QStringLiteral("Seoul");
         auto updatedInspection = inspections[0];
@@ -413,12 +448,6 @@ int main(int argc, char *argv[]) {
             QJsonArray{1, 0, 0, 10}, QJsonArray{0, 1, 0, 20},
             QJsonArray{0, 0, 1, 30}, QJsonArray{0, 0, 0, 1}
         }).toJson(QJsonDocument::Compact));
-        const QString initialPose = QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), 1},
-                {QStringLiteral("y"), 2}, {QStringLiteral("z"), 3}}},
-            {QStringLiteral("orientation"), QJsonObject{{QStringLiteral("w"), 1},
-                {QStringLiteral("x"), 0}, {QStringLiteral("y"), 0}, {QStringLiteral("z"), 0}}}
-        }).toJson(QJsonDocument::Compact));
         {
             const QString connection = QStringLiteral("registration-review-test");
             {
@@ -441,9 +470,11 @@ int main(int argc, char *argv[]) {
                         "VALUES(?,?,?,?,?,?,?)"),
                         {imageId, datasetId, QStringLiteral("image-1"), QStringLiteral("fixture.jpg"), 100, 100,
                          QStringLiteral("INCLUDED")}) &&
-                    execute(QStringLiteral("INSERT INTO camera_pose VALUES(?,?,?,?,?,?)"),
+                    execute(QStringLiteral("INSERT INTO camera_pose "
+                        "(camera_pose_id,image_id,pose_stage,x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg,source_kind,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)"),
                         {QUuid::createUuid().toString(QUuid::WithoutBraces), imageId,
-                         QStringLiteral("INITIAL"), initialPose, QStringLiteral("DEVICE"), QStringLiteral("VALID")}) &&
+                         QStringLiteral("INITIAL"), 1, 2, 3, 0, 0, 0,
+                         QStringLiteral("DEVICE"), QStringLiteral("VALID")}) &&
                     execute(QStringLiteral("INSERT INTO registration_result "
                         "(registration_id,inspection_id,dataset_id,source_cloud_path,model_root,method,matrix_json,"
                         "scale,pose_frame_confirmed,created_at,active,review_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"),
@@ -508,14 +539,14 @@ int main(int argc, char *argv[]) {
                 query.prepare(QStringLiteral("SELECT active FROM registration_result WHERE registration_id=?"));
                 query.addBindValue(oldRegistration);
                 if (!query.exec() || !query.next() || query.value(0).toInt() != 0) return 1;
-                query.prepare(QStringLiteral("SELECT pose_json FROM camera_pose WHERE image_id=? AND pose_stage='MODEL_ALIGNED'"));
+                query.prepare(QStringLiteral("SELECT x_m,y_m,z_m,omega_deg,phi_deg,kappa_deg,registration_id "
+                    "FROM camera_pose WHERE image_id=? AND pose_stage='MODEL_ALIGNED'"));
                 query.addBindValue(imageId);
                 if (!query.exec() || !query.next()) return 1;
-                const auto position = QJsonDocument::fromJson(query.value(0).toString().toUtf8())
-                    .object().value(QStringLiteral("position")).toObject();
-                if (position.value(QStringLiteral("x")).toDouble() != 11 ||
-                    position.value(QStringLiteral("y")).toDouble() != 22 ||
-                    position.value(QStringLiteral("z")).toDouble() != 33) return 1;
+                if (query.value(0).toDouble() != 11 || query.value(1).toDouble() != 22 ||
+                    query.value(2).toDouble() != 33 || query.value(3).isNull() ||
+                    query.value(4).isNull() || query.value(5).isNull() ||
+                    query.value(6).toString() != candidateId) return 1;
                 db.close();
             }
             QSqlDatabase::removeDatabase(connection);

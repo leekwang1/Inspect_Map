@@ -1162,7 +1162,8 @@ private:
                 if (db.open()) {
                     QSqlQuery query(db);
                     query.prepare(QStringLiteral("SELECT COALESCE(NULLIF(i.display_name,''),i.source_identifier),"
-                        "i.width,i.height,p.pose_json FROM image i JOIN camera_pose p ON p.image_id=i.image_id "
+                        "i.width,i.height,p.x_m,p.y_m,p.z_m,p.omega_deg,p.phi_deg,p.kappa_deg "
+                        "FROM image i JOIN camera_pose p ON p.image_id=i.image_id "
                         "WHERE i.dataset_id=? AND p.pose_stage='INITIAL' "
                         "ORDER BY i.capture_time,i.display_name,i.image_id"));
                     query.addBindValue(datasetId);
@@ -1171,7 +1172,11 @@ private:
                         item.name = query.value(0).toString();
                         item.width = query.value(1).toInt();
                         item.height = query.value(2).toInt();
-                        item.pose = parsePreviewCamera(query.value(3).toString());
+                        CameraPoseOpk values{query.value(3).toDouble(), query.value(4).toDouble(),
+                            query.value(5).toDouble(), query.value(6).toDouble(),
+                            query.value(7).toDouble(), query.value(8).toDouble(), true};
+                        for (int i = 3; i <= 8; ++i) values.valid = values.valid && !query.value(i).isNull();
+                        item.pose = previewCamera(values);
                         if (item.pose.valid) cameras_.append(item);
                     }
                     db.close();

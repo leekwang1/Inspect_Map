@@ -12,6 +12,7 @@
 #include <QDateTime>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
 #include <QGraphicsView>
@@ -438,7 +439,8 @@ private:
         restoreNamesButton_->setEnabled(false);
         for (const auto &item : scan_.images)
             displayed_.append({{}, item.sourceId, item.sourcePath, {}, item.width, item.height,
-                               !item.poseJson.isEmpty() && item.poseJson != QStringLiteral("{}"), item.poseJson,
+                               !item.poseJson.isEmpty() && item.poseJson != QStringLiteral("{}"),
+                               cameraPoseFromJson(QJsonDocument::fromJson(item.poseJson.toUtf8()).object()),
                                QFileInfo(item.sourcePath).fileName(), item.captureTime});
         fillImages(false);
         fillClouds(scan_.clouds);
@@ -561,7 +563,7 @@ private:
             const auto &image = displayed_[row];
             const QString name = image.displayName.isEmpty() ? QFileInfo(image.rawPath).fileName() : image.displayName;
             cloudImage_->addItem(name.isEmpty() ? image.sourceId : name);
-            cameras.append(parsePreviewCamera(image.poseJson));
+            cameras.append(previewCamera(image.pose));
             const QStringList values{QString::number(row + 1), name.isEmpty() ? image.sourceId : name,
                 image.hasPose ? QStringLiteral("있음") : QStringLiteral("없음"),
                 image.correctedPath.isEmpty() ? QStringLiteral("없음") : QStringLiteral("완료")};
